@@ -211,6 +211,13 @@ function kindOf(spec) {
  */
 const foes = (a) => !!a && ['phys', 'arts', 'true'].includes(a.dmgType) && !a.heal;
 
+/**
+ * Where a spec's attack turns the operator's attacks while the skill runs (职业-2): on enemies for a healer's (`attackFoes`,
+ * foes), on the allies it heals for one that heals (`attackHeals`: Stronghold heals with a profile whose `dmgType` is heal).
+ * @param {Record<string, any> | undefined} a
+ */
+const attackFlags = (a) => (foes(a) ? { attackFoes: true } : a?.dmgType === 'heal' ? { attackHeals: true } : {});
+
 /** A spec attack's 倍率 over `scale`: its atkScale, × a numeric dmgMul. @param {Record<string, any>} a @param {number} scale */
 const scaleOf = (a, scale) => (Number.isFinite(a.atkScale) ? a.atkScale : scale) * (typeof a.dmgMul === 'number' && Number.isFinite(a.dmgMul) ? a.dmgMul : 1);
 
@@ -234,11 +241,6 @@ function attackOf(spec, mods) {
 }
 
 /**
- * The skill behaviour of every skill a kit describes (兼容-5): its spec for an operator that has one, the engine's
- * generic one otherwise.
- * @type {Readonly<SkillBehavior>}
- */
-/**
  * The spec's onEnd with `reason`, then the skill's buff goes (SPEC_BEHAVIOR.end, endSpecOnLeave).
  * @param {{ b: any, p: any, spec: any }} r @param {string} reason
  */
@@ -259,6 +261,11 @@ export function endSpecOnLeave(u) {
   return true;
 }
 
+/**
+ * The skill behaviour of every skill a kit describes (兼容-5): its spec for an operator that has one, the engine's
+ * generic one otherwise.
+ * @type {Readonly<SkillBehavior>}
+ */
 export const SPEC_BEHAVIOR = Object.freeze({
   /**
    * The running skill's range: the spec's `targeting.rangeGrid` (facing-right [row, col] offsets) as it is now — a kit
@@ -291,7 +298,7 @@ export const SPEC_BEHAVIOR = Object.freeze({
     const { b, p, spec } = r;
     // Stronghold counts the activation before onStart (a kit compares it later); kits.js counts the others at skillStart
     if (p.skill) { p.skill.activations++; p.skill.counted = true; }
-    const flags = { ...spec.flags, ...(spec.attack?.noAttack ? { noAttack: true } : {}), ...(foes(spec.attack) ? { attackFoes: true } : {}) };
+    const flags = { ...spec.flags, ...(spec.attack?.noAttack ? { noAttack: true } : {}), ...attackFlags(spec.attack) };
     if (spec.mods || Object.keys(flags).length) b.giveBuff(p, { key: 'skill', mods: modsOf(spec.mods), flags: flagsOf(flags) });
     call(b, p, spec.onStart, 'skill.onStart');
   },
@@ -309,14 +316,15 @@ export const SPEC_BEHAVIOR = Object.freeze({
   /** @param {any} ctx @param {any} mods */
   /**
    * A spec's attacks (兼容-5): the operator's own attack with the spec's overrides only — the blackboard's attack keys are
-   * the spec's to read (令's S3 atk_scale is its pulses', not her attacks'), and so are the timed modifiers, HP back,
-   * 元素损伤 and push or pull its description gives the engine's skill (技能-9).
+   * the spec's to read (令's S3 atk_scale is its pulses', not her attacks'), and so are the status each hit gives, the
+   * timed modifiers, HP back, 元素损伤 and push or pull its description gives the engine's skill (技能-9): the spec says
+   * its own — `onHitStatus`, or a callback that applies the status —, so the description's would come on top of it.
    * @param {any} ctx @param {any} mods
    */
   attack(ctx, mods) {
     const r = specOf(ctx.self);
     if (!r) return mods;
-    const { hitDebuff: _d, selfHeal: _h, epScale: _e, displace: _p, ...own } = mods;
+    const { hitStatus: _s, hitDebuff: _d, selfHeal: _h, epScale: _e, epRatio: _r, displace: _p, ...own } = mods;
     return attackOf(r.spec, { ...own, scale: 1, times: 1, targets: 1 });
   },
 });
@@ -364,6 +372,19 @@ function mainTarget(b, p, h) {
   const hit = { target, dealt: k.dealt, x: target.x, y: target.y };
   call(b, p, spec.attack?.onHit, 'skill.attack.onHit', hit);
   call(b, p, spec.onHit, 'skill.onHit', hit);
+}
+
+/**
+ * A heal attack of a kitted piece on one target (the engine's `healHit`, 兼容-5): while the skill runs, or for the skill's
+ * own attack, the spec's `onHit` with the target and `heal`, the attack's amount for it — Stronghold's doHeal calls it
+ * after the heal and its chain.
+ * @param {Record<string, any>} k the engine's context
+ */
+export function onHealHit(k) {
+  const r = pieceOf(k.healer);
+  if (!r || !(r.p.skill?.active || k.isSkill)) return;
+  const target = r.b.unitOf(k.target);
+  call(r.b, r.p, r.p.skill?.spec?.onHit, 'skill.onHit', { target, heal: k.amount, x: target.x, y: target.y });
 }
 
 /**

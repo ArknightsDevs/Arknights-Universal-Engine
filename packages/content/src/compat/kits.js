@@ -7,7 +7,7 @@
 import { KIND, bus, reserveIds, traits } from '@aue/sim';
 import { ShBattle } from './battle.js';
 import { ShUnit, hurtAt } from './unit.js';
-import { battles, SPEC_BEHAVIOR, KIT_TRAIT_BEHAVIOR, endSpecOnLeave, onAttackHit, onAttackDone, onSpecHit, onBoomerangHit } from './specs.js';
+import { battles, SPEC_BEHAVIOR, KIT_TRAIT_BEHAVIOR, endSpecOnLeave, onAttackHit, onHealHit, onAttackDone, onSpecHit, onBoomerangHit } from './specs.js';
 import { KIT_BUFF, KIT_BUFF_BEHAVIOR, worldBattles } from './buffhooks.js';
 import { withGrid } from './grid.js';
 import { pieceLeft, pieceBack, keepFreeCuts } from './players.js';
@@ -48,7 +48,7 @@ const KIT_OWNED = Object.freeze({ soulcaster: { summonBlockedScale: 1 } });
  */
 const NO_MODULE_ADDITIONS = Object.freeze({
   vs: [], far: null, crowd: null, packed: null, whiles: [], extraArts: 0, counterArts: 0, epRider: null, burstHit: null, spOn: null, payStack: null, auras: [],
-  summonBoost: null, secondLife: null, pushBoost: null, pullBoost: null, pullTrauma: null,
+  summonBoost: null, secondLife: null, pushBoost: null, pullBoost: null, pullTrauma: null, selfStatus: null,
 });
 
 /** Whether a trait has some of what modules add (NO_MODULE_ADDITIONS). @param {import('@aue/sim').TraitDef} t */
@@ -122,7 +122,18 @@ export function withKitTrait(op, entry, level) {
   const kt = kitTraitOf(entry, level), t = traits.traitOfDef(op), added = moduleAdded(t);
   const over = /** @type {Partial<import('@aue/sim').TraitDef>} */ ({ ...(op.branch && Object.hasOwn(KIT_OWNED, op.branch) ? KIT_OWNED[op.branch] : {}), ...(added ? NO_MODULE_ADDITIONS : {}),
     ...attackFrom(kt ?? {}, t), ...modeFrom(kt ?? {}, t) });
-  return Object.keys(over).length ? { ...op, trait: { ...op.trait, ...over } } : op;
+  const kit = op.skill?.instant ? { ...op, skill: withoutInstant(op.skill) } : op;
+  return Object.keys(over).length ? { ...kit, trait: { ...op.trait, ...over } } : kit;
+}
+
+/**
+ * A skill record without `instant` (技能-16), the engine's reading of what its description does at its start: a kit's skill
+ * acts as its spec says, and its kind is the record's as it was before the engine read that sentence (技能-1, 兼容-5).
+ * @param {import('@aue/sim').SkillDef} skill @returns {import('@aue/sim').SkillDef}
+ */
+function withoutInstant(skill) {
+  const { instant: _instant, ...rest } = skill;
+  return rest;
 }
 
 /** Runs before every other handler of the same event. */
@@ -155,6 +166,7 @@ export function kitsWorld(kits, seen, o = {}) {
     bus.on(w, 'skillEnd', (k) => endOnLeave(k.unit, k.reason), { priority: FIRST });
     bus.on(w, 'skillStart', (k) => { const s = b.pieces.get(`${k.unit.owner}|${k.unit.key}`)?.skill; if (s && !s.counted) s.activations++; if (s) s.counted = false; }, { priority: FIRST });
     bus.on(w, 'attackHit', onAttackHit);
+    bus.on(w, 'healHit', onHealHit);
     bus.on(w, 'attack', onAttackDone, { priority: FIRST });
     bus.on(w, 'hit', onSpecHit, { priority: FIRST });
     bus.on(w, 'boomerangHit', onBoomerangHit);

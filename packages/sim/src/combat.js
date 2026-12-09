@@ -22,7 +22,7 @@ import { ALLY_COLLIDER_RADIUS } from './constants.js';
 import { foeTargets, foeRank, foeAttack, foeHit, foeLanded, foeCancelHit, isFoeOf } from './foes.js';
 import { makeBuff, addBuff, removeBuff } from './buffs.js';
 import { tileOf } from './body.js';
-import { tickSkill, beforeAttack, attackMods, afterAttack } from './skills.js';
+import { tickSkill, beforeAttack, attackMods, afterAttack, ownsSkill } from './skills.js';
 import { skillCounter } from './skilltext.js';
 import { palsyInterrupts, inflict } from './status.js';
 import { draw } from './rng.js';
@@ -41,6 +41,8 @@ import { palsyCut, epOnHit, healDotOn } from './talentelem.js';
 import { disarmed } from './disarm.js';
 import { healable, healHow } from './healthrough.js';
 import { strikes, swingLost } from './hookmore.js';
+import { talentsNow } from './skilltalents.js';
+import { unblockedScaleOf, chainNow, typeVsBlocked } from './lifted.js';
 
 /** @typedef {import('./types.js').World} World @typedef {import('./types.js').Unit} Unit @typedef {import('./types.js').Content} Content */
 /** @typedef {import('./types.js').Cell} Cell @typedef {import('./attrs.js').Stats} Stats */
@@ -115,8 +117,8 @@ export const pickTarget = (w, c, op) => targetsOf(w, c, op)[0] ?? null;
  * aftershock (职业-8) and chain (职业-11); whether the skill makes it, and which of its hits this is (钩子-3). `split`: the
  * share of the amount each of its hits takes, after the defences, and `later` marks the hits after the first (职业-3).
  * @typedef {{ type: import('./types.js').DamageType, amount: number, times: number, element: string, ep: number, splash?: import('./types.js').Splash | null,
- *   aftershock?: number, chain?: import('./types.js').Chain | null, ranged?: boolean, hitStatus?: { key: import('./status.js').StatusKey, seconds: number, value?: number, prob?: number } | null,
- *   hitDebuff?: { seconds: number, mods: Record<string, number> }, displace?: { pull: boolean, force: number, along?: boolean },
+ *   aftershock?: number, chain?: import('./types.js').Chain | null, ranged?: boolean, hitStatus?: import('./types.js').HitStatus | null, epRatio?: number,
+ *   hitDebuff?: { seconds: number, mods: Record<string, number>, flags?: Record<string, boolean> }, displace?: { pull: boolean, force: number, along?: boolean },
  *   skill?: boolean, hit?: 'splash' | 'chain' | 'aftershock', mark?: number, frozen?: number, packed?: { cnt: number, atk: number }, aftershocks?: number, ignoreDef?: number, ignoreSelect?: boolean,
  *   facScale?: number, plain?: number, atkMul?: number, vsBuff?: { key: string, scale: number }, split?: number, later?: boolean }} Load
  */
@@ -173,7 +175,7 @@ function hitTarget(w, c, src, t, load) {
  * facing (`along`), else away from it.
  * @param {World} w @param {Content} c @param {Unit} src @param {Unit} t @param {{ pull: boolean, force: number, along?: boolean }} d
  */
-function displaceOnHit(w, c, src, t, d) {
+export function displaceOnHit(w, c, src, t, d) {
   const [dr, dc] = dirVec(src.dir), at = { x: src.x, y: src.y }, tr = traitOf(c, src);
   if (!d.pull) { push(w, c, t, d.force, { from: at, ...(d.along ? { dir: { x: dc, y: dr } } : {}) }); return; }
   const far = tr.pullBoost && hypot(t.x - src.x, t.y - src.y) > tr.pullBoost.range ? tr.pullBoost.level : 0;
@@ -182,12 +184,15 @@ function displaceOnHit(w, c, src, t, d) {
 }
 
 /**
- * A hit's damage on a target (damageOf), an operator's by its trait's 倍率 for the target (职业-17).
+ * A hit's damage on a target (damageOf), an operator's by its trait's 倍率 for the target (职业-17) and with its trait's
+ * heal for it as it lands (`traitHeal`, 职业-11).
  * @param {World} w @param {Content} c @param {Unit | null} op @param {Unit} t @param {Load} load
  */
 function hitDamage(w, c, op, t, load) {
   const dmg = damageOf(load, t);
-  if (op) vsDamage(w, c, op, t, dmg);
+  if (!op) return dmg;
+  vsDamage(w, c, op, t, dmg);
+  dmg.traitHeal = true;
   return dmg;
 }
 
@@ -238,7 +243,8 @@ function oneHit(w, c, src, t, load) {
   if (op) traitDealt(w, c, op, t, { dmg, taken: dealt });
   if (dealt > 0) afterDamage(w, c, { src, t, dealt, ranged: !!load.ranged });
   if (op && alive && t.hp <= 0) traitKill(w, c, op, t);
-  if (el && load.ep > 0) dealEpFrom(w, t, el, load.ep * vsEp(w, c, src, t), { src, c });
+  const ep = load.ep + (load.epRatio ? dealt * load.epRatio : 0);
+  if (el && ep > 0) dealEpFrom(w, t, el, ep * vsEp(w, c, src, t), { src, c });
   if (alive && t.hp > 0) hitEffects(w, t, load, src);
   if (op && alive) traitHit(w, c, op, t);
   ridesOn(w, c, { src, t, load }, dmg, dealt);
@@ -246,25 +252,35 @@ function oneHit(w, c, src, t, load) {
 }
 
 /**
- * What a hit gives a target that is still up (状态-5, 技能-9): its status — at its chance when it has one —, its timed
- * modifiers.
+ * What a hit gives a target that is still up (状态-5, 技能-9): its status, its timed modifiers.
  * @param {World} w @param {Unit} t @param {Load} load @param {Unit | null} src
  */
 function hitEffects(w, t, load, src) {
-  const h = load.hitStatus;
-  if (h && !(h.prob !== undefined && draw(w) >= h.prob)) inflict(w, t, h.key, statusOf(h, src));
+  if (load.hitStatus) hitStatusOn(w, t, { h: load.hitStatus, main: !load.hit }, src);
   if (load.hitDebuff) debuffOnHit(t, load.hitDebuff, src);
 }
 
 /**
+ * The status a hit gives (技能-9): at its chance when it has one (one draw per hit); its `main` seconds on the attack's
+ * main target, its `seconds` on any other; not on a target that already holds the flag it names in `unless`.
+ * @param {World} w @param {Unit} t @param {{ h: import('./types.js').HitStatus, main: boolean }} hit @param {Unit | null} src
+ */
+function hitStatusOn(w, t, hit, src) {
+  const h = hit.h, seconds = hit.main && h.main !== undefined ? h.main : h.seconds;
+  if (h.prob !== undefined && draw(w) >= h.prob) return;
+  if (h.unless && statsOf(t).flags[h.unless]) return;
+  if (seconds > 0 || h.main === undefined) inflict(w, t, h.key, statusOf({ ...h, seconds }, src));
+}
+
+/**
  * A skill's modifiers on a target its hit reached, for some seconds (技能-9): one buff per source, `hitDebuff:<its id>`,
- * the time starting again at each hit.
- * @param {Unit} t @param {{ seconds: number, mods: Record<string, number> }} d @param {Unit | null} src
+ * the time starting again at each hit; the buff's flags when it has some.
+ * @param {Unit} t @param {{ seconds: number, mods: Record<string, number>, flags?: Record<string, boolean> }} d @param {Unit | null} src
  */
 function debuffOnHit(t, d, src) {
   const key = `hitDebuff:${src ? src.id : -1}`;
   removeBuff(t, key);
-  addBuff(t, makeBuff({ key, src: src ? src.id : -1, left: secondsToFrames(d.seconds), mods: d.mods }));
+  addBuff(t, makeBuff({ key, src: src ? src.id : -1, left: secondsToFrames(d.seconds), mods: d.mods, ...(d.flags ? { flags: d.flags } : {}) }));
 }
 
 /**
@@ -285,6 +301,12 @@ const atkOf = (a, pct) => (pct ? computeStats({ base: a.base, buffs: [...a.buffs
 const vsBuffOf = (mods) => (mods.vsBuff ? { vsBuff: mods.vsBuff } : {});
 
 /**
+ * The 元素损伤 of a share of the damage a hit did (技能-9), on a load; absent otherwise, so no hash changes. Outside loadOf,
+ * which has no room for one more branch. @param {AttackMods} mods
+ */
+const epRatioOf = (mods) => (mods.epRatio ? { epRatio: mods.epRatio } : {});
+
+/**
  * An enemy's chain on a load (敌能-142); an operator's comes from its trait in loadFor. Absent otherwise, so no hash
  * changes. Outside loadOf, which has no room for one more branch. @param {AttackMods} mods
  */
@@ -300,6 +322,7 @@ const loadOf = (a, mods) => {
   return {
     type: mods.type ?? a.base.dmgType, amount: plain * mods.scale * atkMul, times: mods.times, element: mods.element ?? '',
     ep: (mods.ep ?? 0) + (mods.epScale ? statsOf(a).atk * mods.epScale : 0),
+    ...epRatioOf(mods),
     ...(mods.hitStatus ? { hitStatus: mods.hitStatus } : {}), ...(mods.hitDebuff ? { hitDebuff: mods.hitDebuff } : {}), ...(mods.displace ? { displace: mods.displace } : {}), ...(mods.skill ? { skill: true } : {}), ...(mods.mark ? { mark: mods.mark } : {}),
     ...(mods.frozen ? { frozen: mods.frozen } : {}), ...(mods.ignoreDef ? { ignoreDef: mods.ignoreDef } : {}),
     ...vsBuffOf(mods),
@@ -350,7 +373,7 @@ function loadFor(w, c, a, t, load) {
   const tr = traitOf(c, a), splash = splashNow(a, tr.skillSplash && inSkill(a) ? tr.skillSplash : tr.splash);
   const shocks = aftershockCount(a, tr.aftershock, tr.aftershocks);
   return {
-    ...hit, amount: hit.amount * traitScale(w, c, a, t) * funnelScale(w, c, a, t), splash, aftershock: tr.aftershock, chain: tr.chain,
+    ...hit, amount: hit.amount * traitScale(w, c, a, t) * funnelScale(w, c, a, t), splash, aftershock: tr.aftershock, chain: chainNow(a, tr), ...typeVsBlocked(w, c, a, t, ownsSkill),
     ...(shocks !== 1 ? { aftershocks: shocks } : {}),
     ...(tr.packed ? { packed: tr.packed } : {}),
     ...(tr.hitMul !== 1 ? { split: tr.hitMul } : {}),
@@ -365,7 +388,7 @@ function loadFor(w, c, a, t, load) {
 export function traitScale(w, c, a, t) {
   if (a.kind !== KIND.OPERATOR) return 1;
   const tr = traitOf(c, a), bySummon = tr.summonBlockedScale !== 1 && summonHeld(w, a)(t);
-  return (t.blockedBy !== a.id ? tr.unblockedScale : 1) * (bySummon ? tr.summonBlockedScale : 1) * zoneScale(c, a, t, tr);
+  return (t.blockedBy !== a.id ? unblockedScaleOf(a, tr) : 1) * (bySummon ? tr.summonBlockedScale : 1) * zoneScale(c, a, t, tr);
 }
 
 /**
@@ -432,10 +455,11 @@ function jumpHits(w, c, src, t, load) {
  * chain's share of the one before; each heal also restores element values by the trait's share of it (× its talents' on
  * a ground unit, 职业-31), gives the one healed its talents' SP for it (职业-25) and leaves their heal over time (职业-29);
  * what the talents give for any heal is the heal hook's (职业-33). One it heals through 禁疗 is healed through it (伤害-13).
+ * Then the `healHit` event (钩子-3), with the attack's amount for the target before the heal multipliers.
  * @param {World} w @param {Content} c @param {Unit} a @param {Unit} t @param {{ load: Load, jumps: Unit[] }} how
  */
 function heals(w, c, a, t, how) {
-  const ep = traitOf(c, a).epHeal;
+  const ep = traitOf(c, a).epHeal, first = how.load.amount * vsHeal(w, c, a, t);
   let amount = how.load.amount;
   for (const u of [t, ...how.jumps]) {
     for (let k = 0; k < how.load.times; k++) {
@@ -446,6 +470,7 @@ function heals(w, c, a, t, how) {
     }
     amount *= how.load.chain?.scale ?? 1;
   }
+  if (hasHook(w, 'healHit')) emit(w, 'healHit', { healer: a, target: t, amount: first, isSkill: !!how.load.skill, mark: how.load.mark ?? 0 });
 }
 
 /**
@@ -586,8 +611,19 @@ function advanceSwing(w, c, a) {
 }
 
 /**
- * One operator's attack (攻击-1, 攻击-2, 技能-3…技能-5, 职业-2, 职业-3): a swing under way goes on; with the cooldown
- * out, no swing and a target, its skill may start or end, the first targets are locked — as many as the skill's mods or
+ * The attack already due is not made (兼容-5). The skill that starts as the operator is about to attack may hold it
+ * back (`noAttack`), or that start may leave the operator down. Stronghold re-reads the profile after `onAboutToAttack`
+ * and returns before `performAttack`, without restarting the cooldown (`server/sim/ai.js` `updateAlly`).
+ * @param {Content} c @param {Unit} op @returns {boolean}
+ */
+function dueAttackDropped(c, op) {
+  return op.hp <= 0 || !mayAttack(c, op);
+}
+
+/**
+ * One operator's attack (攻击-1, 攻击-2, 技能-3…技能-5, 职业-2, 职业-3, 兼容-5): a swing under way goes on; with the cooldown
+ * out, no swing and a target, its skill may start or end. If that start holds the operator back, the attack already due
+ * is dropped and the cooldown stays where it is. Otherwise the first targets are locked — as many as the skill's mods or
  * the trait allow, whichever is more; the trait's hits multiply the skill's — and a new swing starts.
  * @param {World} w @param {Content} c @param {Unit} op
  */
@@ -598,7 +634,12 @@ function operatorAttack(w, c, op) {
   const found = mayAttack(c, op) && traitAsk(w, c, op, 'canAttack') !== false ? targetsOf(w, c, op) : [], hold = holdFrames(w, c, op, found.length > 0);
   if (hold > 0) { op.atkCd = hold - 1; op.anim = ANIM.IDLE; return; }
   if (found.length === 0) { op.anim = ANIM.IDLE; return; }
-  const a = armed(w, c, op, timedAttack(w, c, op, critMods(w, c, op, beforeAttack(w, c, op))));
+  const mods = beforeAttack(w, c, op);
+  if (dueAttackDropped(c, op)) {
+    op.anim = ANIM.IDLE;
+    return;
+  }
+  const a = armed(w, c, op, timedAttack(w, c, op, critMods(w, c, op, mods)));
   startSwing(w, c, op, a.targets, a.mods);
 }
 
@@ -701,7 +742,7 @@ function chanceOf(w, c, op, k) {
 function critMods(w, c, op, mods) {
   let out = mods;
   if (mods.heal || healerNow(c, op)) return healMore(w, c, op, out);
-  for (const k of c.operators[op.key].critTalents ?? []) {
+  for (const k of talentsNow(c.operators[op.key], op).critTalents ?? []) {
     if (draw(w) >= chanceOf(w, c, op, k)) continue;
     out = k.pick ? picked(w, out, k.pick) : crit(op, out, k);
   }

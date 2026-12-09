@@ -5,7 +5,7 @@ import { FPS, secondsToFrames } from '@aue/math';
 import { KIND } from '@aue/schema';
 import { statsOf } from './attrs.js';
 import { makeBuff, addBuff, removeBuff } from './buffs.js';
-import { inflict } from './status.js';
+import { inflict, inflictTalent } from './status.js';
 import { dealDamage, heal } from './damage.js';
 import { draw } from './rng.js';
 import { dealEpFrom } from './elements.js';
@@ -18,6 +18,7 @@ import { dealtSp } from './talentmore.js';
 import { fightKill, comboHit, afterNonLethal } from './talentfight.js';
 import { rangeKeys, inKeys } from './targeting.js';
 import { woundedInRange } from './chain.js';
+import { talentsNow } from './skilltalents.js';
 
 /** @typedef {import('./types.js').World} World @typedef {import('./types.js').Unit} Unit @typedef {import('./types.js').Content} Content */
 /** @typedef {import('./types.js').TraitDef} TraitDef @typedef {import('./types.js').OperatorDef} OperatorDef */
@@ -41,7 +42,7 @@ export const defaultTrait = (position) => ({
   minDamage: null, deployStun: null, deployBlast: null, fieldBuffs: [], shareGain: null, stackShare: null, healShare: 0, healMore: 0, statusHeal: null, lowHeal: null,
   overhealBarrier: null, healBarrier: null, skillEndHeal: null, resistRegen: 0, overflowBarrier: 0, sameTarget: null, skipStatus: '', attackerMods: null, hitStatusPlus: 0,
   energyScale: 1, kindStack: null, slainKinds: false, skillStrike: null, spendBoost: null, stayVuln: null, combo: null, nonLethal: null, chargedRider: 0, fieldVs: null,
-  powerAttacks: null, timedBlast: null, firstBlock: null, bb: {},
+  powerAttacks: null, timedBlast: null, firstBlock: null, selfStatus: null, bb: {},
 });
 
 /**
@@ -116,8 +117,8 @@ export function traitOfDef(d) {
   return trait;
 }
 
-/** A deployed operator's trait. @param {Content} c @param {Unit} op @returns {TraitDef} */
-export const traitOf = (c, op) => traitOfDef(c.operators[op.key]);
+/** A deployed operator's trait, with what its running skill changes of its talents (技能-17). @param {Content} c @param {Unit} op @returns {TraitDef} */
+export const traitOf = (c, op) => traitOfDef(talentsNow(c.operators[op.key], op));
 
 /** The key of the buff that holds a 傀儡师's phase (职业-15). */
 export const DOLL = 'doll';
@@ -306,7 +307,7 @@ export function traitSkip(w, c, op) {
 /**
  * A newly deployed operator's trait (职业-4, 职业-10): its lasting modifiers and flags as a buff, its upkeep —
  * the HP drain each second, the cost it consumes — as buffs without an end — unless its behaviour owns them (职业-6),
- * then its talents' trackers and their buffs on its life (职业-26, 职业-27), then its behaviour's deploy.
+ * the status it holds (`selfStatus`), then its talents' trackers and their buffs on its life (职业-26, 职业-27), then its behaviour's deploy.
  * @param {World} w @param {Content} c @param {Unit} op
  */
 export function traitDeploy(w, c, op) {
@@ -316,6 +317,7 @@ export function traitDeploy(w, c, op) {
     if (t.hpDrain > 0) addBuff(op, makeBuff({ key: 'drain', src: op.id, every: FPS, fixed: true, value: t.hpDrain }));
     if (t.costDrain) addBuff(op, makeBuff({ key: 'upkeep', src: op.id, every: secondsToFrames(t.costDrain.every), fixed: true, value: t.costDrain.cost }));
   }
+  if (t.selfStatus) inflictTalent(w, op, op, t.selfStatus);
   trackTime(w, c, op);
   lifeDeploy(w, c, op);
   behaviorOf(c, op)?.deploy?.(contextOf(w, c, op));
@@ -381,11 +383,12 @@ export function traitKill(w, c, op, target) {
 
 /**
  * Deals damage as an operator's attack or skill and credits a kill to it (职业-5): the target had HP before and has
- * none after. Returns the HP taken.
+ * none after; its trait heals for it as it lands (`traitHeal`, 职业-11). Returns the HP taken.
  * @param {World} w @param {Content} c @param {Unit} op @param {Unit} target @param {import('./damage.js').Damage} dmg
  */
 export function creditedDamage(w, c, op, target, dmg) {
   vsDamage(w, c, op, target, dmg);
+  dmg.traitHeal = true;
   const alive = target.hp > 0, taken = dealDamage(w, op, target, dmg, c);
   traitDealt(w, c, op, target, { dmg, taken });
   if (alive && target.hp <= 0) traitKill(w, c, op, target);
@@ -405,10 +408,23 @@ function healOnDamage(w, c, op, taken, share) {
 }
 
 /**
+ * The heal of a trait for a hit of its operator's own (`healOnHit`, 咒愈师, 职业-11), as the hit is applied: after the HP
+ * is taken and the `damageApplied` event, before the `damaged` event — so before the heal for a hit that a `damaged`
+ * handler deals —: one operator, by that share of the damage. 生命流失, a sourceless hit (伤害-7) and a hit on anyone
+ * but an enemy aside.
+ * @param {World} w @param {Content} c @param {Unit} op @param {Unit} target @param {{ dmg: import('./damage.js').Damage, taken: number }} hit the hit and the HP it took
+ */
+export function healForHit(w, c, op, target, hit) {
+  if (!(hit.taken > 0) || hit.dmg.hpLoss || hit.dmg.sourceless || target.kind !== KIND.ENEMY || op.kind !== KIND.OPERATOR || op.hp <= 0) return;
+  const share = traitOf(c, op).healOnHit;
+  if (share > 0) healOnDamage(w, c, op, hit.taken, share);
+}
+
+/**
  * What a hit this operator dealt an enemy sets off (职业-9, 职业-11). A trait that heals itself for every hit
  * (`selfHealOn` 'damage', 武者) restores its `selfHeal` once for each hit of its that took HP from an enemy — any hit
- * with it as the source, an attack's or not. One that heals for the damage (`healOnHit`, 咒愈师) restores one operator
- * by that share of it. 生命流失 and a sourceless hit (伤害-7) aside, and so is a hit on anyone but an enemy. Such a hit
+ * with it as the source, an attack's or not; one that heals for the damage did so as the hit was applied (healForHit).
+ * 生命流失 and a sourceless hit (伤害-7) aside, and so is a hit on anyone but an enemy. Such a hit
  * is also a step of its talents' damage stacks (职业-25) and gives their SP for damage (职业-31); a run of hits counts
  * it, a blow that may not kill leaves 重伤 (职业-34).
  * @param {World} w @param {Content} c @param {Unit} op @param {Unit} target @param {{ dmg: import('./damage.js').Damage, taken: number }} hit the hit and the HP it took
@@ -417,7 +433,6 @@ export function traitDealt(w, c, op, target, hit) {
   if (!(hit.taken > 0) || hit.dmg.hpLoss || hit.dmg.sourceless || target.kind !== KIND.ENEMY || op.hp <= 0) return;
   const t = traitOf(c, op);
   if (t.selfHealOn === 'damage' && t.selfHeal > 0) w.events.push({ type: 'heal', id: op.id, target: op.id, amount: heal(w, op, op, t.selfHeal, { trait: true }) });
-  if (t.healOnHit > 0) healOnDamage(w, c, op, hit.taken, t.healOnHit);
   if (t.stacks.length) talentDealt(c, op, hit.dmg);
   if (t.talentSp.length) dealtSp(w, c, op);
   comboHit(w, c, op);

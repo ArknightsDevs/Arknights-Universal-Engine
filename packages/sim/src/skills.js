@@ -15,6 +15,8 @@ import { restartCharge } from './modes.js';
 import { talentSkillEnd, talentSkillStart } from './talentfx.js';
 import { openSkillText, closeSkillText, healSkillAllies } from './skilltext.js';
 import { openSkillText2, tickSkillText2, closeSkillText2 } from './skilltext2.js';
+import { liftedFlags } from './lifted.js';
+import { chargeStart, chargedBb, chargedMods, chargedSeconds, chargedShots, chargedAttack } from './chargedskill.js';
 
 /** @typedef {import('./types.js').World} World @typedef {import('./types.js').Unit} Unit @typedef {import('./types.js').Content} Content */
 /** @typedef {import('./types.js').SkillDef} SkillDef @typedef {import('./types.js').SkillState} SkillState */
@@ -28,7 +30,7 @@ import { openSkillText2, tickSkillText2, closeSkillText2 } from './skilltext2.js
  * (`hits` hits spread over `duration` seconds, the k-th at k × duration ÷ hits, then `after` seconds of cooldown), the
  * tile splash's share on the others (`splashScale`, 敌能-26), hits without a projectile (`direct`) and a 倍率 on a
  * frozen target (`frozen`, 敌能-27); `mark`, a mark content gave this attack (钩子-3 beforeAttack); a skill's timed modifiers on
- * each target (`hitDebuff`), the operator's HP back after it (`selfHeal`), 元素损伤 of `epScale` × its attack (技能-9); the
+ * each target (`hitDebuff`), the operator's HP back after it (`selfHeal`), 元素损伤 of `epScale` × its attack or `epRatio` × the HP the hit took (技能-9); the
  * share of the targets' 防御 its hits ignore (`ignoreDef`, 攻击-4). `ignoreSelect` lets that attack's tile splash reach
  * 隐匿 and 起飞, and its hits are not refused for 起飞 (敌能-55); 无敌 still stops them. `facScale` is the 攻击力倍率 in place of
  * `scale` when that hit's target is a 守御-3 facility (敌能-122). `vsBuff`: a 倍率 × `scale` on a target that holds a
@@ -36,8 +38,8 @@ import { openSkillText2, tickSkillText2, closeSkillText2 } from './skilltext2.js
  * `chain`: an enemy's jumping chain (敌能-142, the 职业-11 chain on our side).
  * @typedef {{ scale: number, times: number, targets: number, skill: boolean, element?: import('./elements.js').Element, ep?: number, chain?: import('./types.js').Chain,
  *   type?: import('./types.js').DamageType, cross?: boolean, atkPct?: number, channel?: { hits: number, duration: number, after: number }, heal?: boolean, square?: boolean, blocked?: boolean, more?: number,
- *   hitStatus?: { key: import('./status.js').StatusKey, seconds: number, prob?: number }, mark?: number, splashScale?: number, direct?: boolean, frozen?: number, facScale?: number,
- *   hitDebuff?: { seconds: number, mods: Record<string, number> }, selfHeal?: number, epScale?: number,
+ *   hitStatus?: import('./types.js').HitStatus, mark?: number, splashScale?: number, direct?: boolean, frozen?: number, facScale?: number,
+ *   hitDebuff?: { seconds: number, mods: Record<string, number>, flags?: Record<string, boolean> }, selfHeal?: number, epScale?: number, epRatio?: number,
  *   displace?: { pull: boolean, force: number, along?: boolean }, ignoreDef?: number, splash?: import('./types.js').Splash, ignoreSelect?: boolean,
  *   vsBuff?: { key: string, scale: number } }} AttackMods
  */
@@ -73,8 +75,8 @@ export const STAT_KEYS = Object.freeze({
   magic_resist_penetrate_fixed: 'resIgnoreFlat', hp_recovery_per_sec: 'hpRegen',
 });
 
-/** Blackboard keys of the attacks a skill makes (技能-5). */
-const ATTACK_KEYS = Object.freeze(['atk_scale', 'attack@atk_scale', 'times', 'attack@times', 'max_target', 'attack@max_target']);
+/** Blackboard keys of the attacks a skill makes (技能-5); one of them makes a skill with no duration a next-attack skill (技能-1). Content reads this list too. */
+export const ATTACK_KEYS = Object.freeze(['atk_scale', 'attack@atk_scale', 'times', 'attack@times', 'max_target', 'attack@max_target']);
 
 /** Why a skill may have ended on its own, so one that switches at its end may ask for the switch (职业-15). A switch or a move does not. */
 const OWN_END = new Set(['duration', 'instant', 'ammo', 'stopped']);
@@ -82,7 +84,8 @@ const OWN_END = new Set(['duration', 'instant', 'ammo', 'stopped']);
 /**
  * A skill's kind (技能-1): passive; ammo; one that throws a 炼金单元 is instant (技能-13); with a duration, or running until it
  * is closed (技能-4); one that switches to the 替身 as it starts, with no duration, is instant — its attack keys belong to the
- * 替身, not a next attack (职业-15); a next-attack skill (no duration, attack keys, or 技能-14 heals an ally on the attack); instant.
+ * 替身, not a next attack (职业-15); one whose description hits the enemies around it as it starts is instant too: its attack
+ * keys are that hit's (技能-16); a next-attack skill (no duration, attack keys, or 技能-14 heals an ally on the attack); instant.
  * @param {SkillDef} def @returns {SkillKind}
  */
 export function kindOf(def) {
@@ -90,7 +93,7 @@ export function kindOf(def) {
   if (def.ammo) return 'ammo';
   if (def.alchemy) return 'instant';
   if (def.duration > 0 || def.forever) return 'duration';
-  if (def.doll === 'start') return 'instant';
+  if (def.doll === 'start' || def.instant) return 'instant';
   if (def.extra?.allyHeal?.on === 'attack') return 'next';
   return ATTACK_KEYS.some((k) => k in def.bb) ? 'next' : 'instant';
 }
@@ -126,19 +129,42 @@ export const GENERIC = Object.freeze({
   end(ctx) { ctx.removeBuff(ctx.self, 'skill'); },
 });
 
+/**
+ * Whether a registered behaviour is, in effect, the generic one (技能-6): every key is the generic's own — the same function —
+ * except `trigger`, which only says when the skill starts (技能-3) and gives no effect to do twice. A key the generic has and the
+ * behaviour lacks, or one the generic does not have, makes it a behaviour of its own.
+ * @param {SkillBehavior} b
+ */
+export function isGeneric(b) {
+  const own = /** @type {Record<string, unknown>} */ (b), generic = /** @type {Record<string, unknown>} */ (GENERIC);
+  for (const k of new Set([...Object.keys(own), ...Object.keys(generic)])) if (k !== 'trigger' && own[k] !== generic[k]) return false;
+  return true;
+}
+
+/**
+ * Whether the content runs this skill itself (技能-6): a behaviour is registered for its id and it is not just the generic one
+ * with a `trigger`. Then what the description reads (技能-9, 技能-14, 技能-15, 技能-16) is left to that behaviour.
+ * @param {Content} c @param {string} id
+ */
+export function ownsSkill(c, id) {
+  const own = c.behaviors?.skills;
+  return !!own && Object.hasOwn(own, id) && !isGeneric(own[id]);
+}
+
 /** @param {Content} c @param {Unit} op @returns {SkillDef} */
 const defOf = (c, op) => /** @type {SkillDef} */ (c.operators[op.key].skill);
 
 /**
- * The blackboard a skill's behaviour reads (技能-5, 技能-10): the record's — without `cost` for a skill that costs it to
- * start, whose `cost` is the price, not cost it gives.
- * @param {SkillDef} def @returns {Record<string, number>}
- * @param {Content} c
+ * The blackboard a skill's behaviour reads (技能-4, 技能-5, 技能-10): the record's — without `cost` for a skill that costs it to
+ * start, whose `cost` is the price, not cost it gives; without the keys of its 蓄力 part unless it started charged.
+ * @param {SkillDef} def @param {Content} c @param {SkillState | null} st
+ * @returns {Record<string, number>}
  */
-function bbOf(def, c) {
+function bbOf(def, c, st) {
+  const bb = def.charged ? chargedBb(def, st, ownsSkill(c, def.id)) : def.bb;
   // 技能-15: a cost gained bit by bit from the plain `cost` is not also gained at the start — unless the id has a behaviour of its own (技能-6), as 技能-15 then does nothing
-  if (def.extra?.costGain?.plain && behaviorOf(c, def.id) === GENERIC) return Object.fromEntries(Object.entries(def.bb).filter(([k]) => k !== 'cost'));
-  return def.spend ? Object.fromEntries(Object.entries(def.bb).filter(([k]) => k !== 'cost')) : def.bb;
+  if (def.extra?.costGain?.plain && !ownsSkill(c, def.id)) return Object.fromEntries(Object.entries(bb).filter(([k]) => k !== 'cost'));
+  return def.spend ? Object.fromEntries(Object.entries(bb).filter(([k]) => k !== 'cost')) : bb;
 }
 /** @param {Content} c @param {string} id @returns {SkillBehavior} */
 const behaviorOf = (c, id) => (c.behaviors?.skills && Object.hasOwn(c.behaviors.skills, id) ? c.behaviors.skills[id] : GENERIC);
@@ -148,9 +174,9 @@ const behaviorOf = (c, id) => (c.behaviors?.skills && Object.hasOwn(c.behaviors.
  * @param {World} w @param {Content} c @param {Unit} op @returns {{ kind: SkillKind, seconds: number, ctx: SkillContext }}
  */
 function timingOf(w, c, op) {
-  const def = defOf(c, op), ctx = { ...actorContext(w, c, op, bbOf(def, c)), kind: kindOf(def), extra: def.extra?.mods ?? {} };
+  const def = defOf(c, op), ctx = { ...actorContext(w, c, op, bbOf(def, c, op.skill)), kind: kindOf(def), extra: { ...def.extra?.mods, ...chargedMods(def, op.skill) } };
   const t = behaviorOf(c, def.id).timing?.(ctx) ?? null;
-  return { kind: t?.kind ?? ctx.kind, seconds: t?.seconds ?? def.duration, ctx: { ...ctx, kind: t?.kind ?? ctx.kind } };
+  return { kind: t?.kind ?? ctx.kind, seconds: t?.seconds ?? chargedSeconds(def, op.skill) ?? def.duration, ctx: { ...ctx, kind: t?.kind ?? ctx.kind } };
 }
 
 /** @param {World} w @param {Content} c @param {Unit} op @returns {SkillContext} */
@@ -170,6 +196,7 @@ export function endSkill(w, c, op, reason = 'duration') {
   removeBuff(op, 'spendAtk');
   removeBuff(op, 'skillFlags');
   st.active = false; st.armed = false; st.dur = -1; st.ammo = 0;
+  delete st.charged;
   restartCharge(op);
   w.events.push({ type: 'skill', id: op.id, active: 0 });
   talentSkillEnd(w, c, op, reason);
@@ -206,41 +233,73 @@ export function setTimeLeft(st, frames) {
 const runFrames = (kind, seconds) => ((kind === 'duration' || kind === 'passive' || kind === 'ammo') && seconds > 0 && Number.isFinite(seconds) ? secondsToFrames(seconds) : -1);
 
 /**
+ * The shots an ammo skill holds as it starts (技能-4): the 蓄力 part's, else the blackboard's `attack@trigger_time`, `trigger_time`,
+ * `cnt`, else 1; and more by its holder's `ammoFlat` (部署-7).
+ * @param {Unit} op @param {SkillDef} def @param {SkillState} st
+ */
+function shotsOf(op, def, st) {
+  const base = chargedShots(def, st) ?? def.bb['attack@trigger_time'] ?? def.bb.trigger_time ?? def.bb.cnt ?? 1;
+  return Math.max(1, base) + Math.max(0, Math.floor(statsOf(op).sum.ammoFlat ?? 0));
+}
+
+/**
  * Starts a skill (技能-3, 技能-4): it takes its cost; by kind it lasts its duration, holds its ammo (more by its holder's
  * `ammoFlat`, summed: 部署-7), waits for the next attack, or acts at once and ends. The `skillStart` event (钩子-3) follows its behaviour's start, with why: `manual`,
  * `auto` or `deploy` (a passive skill). A free start (content's own, 技能-3) takes no cost.
  * @param {World} w @param {Content} c @param {Unit} op @param {string} [reason] @param {boolean} [free]
  */
 export function activate(w, c, op, reason = 'auto', free = false) {
-  const st = /** @type {SkillState} */ (op.skill), def = defOf(c, op), { kind, seconds } = timingOf(w, c, op);
-  if (!free) spendSp(st);
+  const st = /** @type {SkillState} */ (op.skill), def = defOf(c, op), takesAll = chargeStart(def, st, ownsSkill(c, def.id), free), { kind, seconds } = timingOf(w, c, op);
+  if (!free) spendSp(st, takesAll);
   if (!free && def.spend) payFor(w, c, op, def.spend);
   st.active = true; st.at = w.frame;
   st.armed = kind === 'next';
   st.dur = runFrames(kind, seconds);
-  st.ammo = kind === 'ammo' ? Math.max(1, def.bb['attack@trigger_time'] ?? def.bb.trigger_time ?? def.bb.cnt ?? 1) + Math.max(0, Math.floor(statsOf(op).sum.ammoFlat ?? 0)) : 0;
+  st.ammo = kind === 'ammo' ? shotsOf(op, def, st) : 0;
   w.events.push({ type: 'skill', id: op.id, active: 1 });
   talentSkillStart(w, c, op);
   behaviorOf(c, st.id).start?.(contextOf(w, c, op));
   holdFlags(op, def, kind);
-  openSkillText(w, c, op);
+  const held = openSkillText(w, c, op);
   openSkillText2(w, c, op);
-  if (def.alchemy) throwAlchemy(w, c, op, def.alchemy);
+  throwGeneric(w, c, op, def);
   grantSummons(w, c, op, 'start');
   emit(w, 'skillStart', { unit: op, reason });
-  if (kind === 'instant') endSkill(w, c, op, 'instant');
+  if (kind === 'instant') settleInstant(w, c, op, held);
   // After an instant skill's own end, so that end is not the switch and this request is still there for the flush (职业-15).
   if (def.doll === 'start') st.dollPending = true;
 }
 
 /**
+ * The 炼金单元 a skill throws as it starts (技能-13) — unless it has a behaviour of its own (技能-6), which throws its own or none:
+ * the generic one as well would hurt twice.
+ * @param {World} w @param {Content} c @param {Unit} op @param {SkillDef} def
+ */
+function throwGeneric(w, c, op, def) {
+  if (def.alchemy && !ownsSkill(c, def.id)) throwAlchemy(w, c, op, def.alchemy);
+}
+
+/**
+ * An instant skill after it started (技能-4, 技能-16): over in its frame — unless its strike pulled an enemy and says how long it
+ * keeps the skill (`held` seconds): it then runs those seconds, with no SP back, and ends by its time.
+ * @param {World} w @param {Content} c @param {Unit} op @param {number} held
+ */
+function settleInstant(w, c, op, held) {
+  if (held > 0) /** @type {SkillState} */ (op.skill).dur = secondsToFrames(held);
+  else endSkill(w, c, op, 'instant');
+}
+
+/**
  * The flags a skill's description gives while it runs (技能-9, e.g. 不死): a buff `skillFlags` from its start until it
- * ends, whatever its behaviour; none for a skill that does not run (instant, next attack).
+ * ends, whatever its behaviour; none for a skill that does not run (instant). A next-attack skill holds only what it lifts of
+ * its trait and, started charged, the modifiers its 蓄力 part adds (攻击距离+2, 技能-4): it has no buff of its own, and its
+ * attack lands while it is armed, which is when it ends.
  * @param {Unit} op @param {SkillDef} def @param {SkillKind} kind
  */
 function holdFlags(op, def, kind) {
-  const flags = def.extra?.flags;
-  if (flags && kind !== 'instant' && kind !== 'next') addBuff(op, makeBuff({ key: 'skillFlags', src: op.id, flags }));
+  const flags = def.extra?.flags, held = flags && kind === 'next' ? liftedFlags(flags) : flags;
+  const mods = kind === 'next' ? chargedMods(def, op.skill) : {};
+  if ((held || Object.keys(mods).length > 0) && kind !== 'instant') addBuff(op, makeBuff({ key: 'skillFlags', src: op.id, flags: held ?? undefined, mods }));
 }
 
 /**
@@ -336,9 +395,9 @@ export function attackMods(w, c, op) {
   const st = op.skill, plain = { scale: 1, times: 1, targets: 1, skill: false };
   if (!st) return plain;
   const kind = timingOf(w, c, op).kind;
-  if (st.active && kind === 'passive' && behaviorOf(c, st.id) === GENERIC) return pushed(w, c, op, hitExtra(plain, defOf(c, op)));
+  if (st.active && kind === 'passive' && !ownsSkill(c, st.id)) return pushed(w, c, op, hitExtra(plain, defOf(c, op)));
   if (!st.active || kind === 'instant' || kind === 'passive') return plain;
-  const mods = withExtra(skillMods(defOf(c, op).bb, defOf(c, op).extra?.hitScale), defOf(c, op)), beh = behaviorOf(c, st.id);
+  const def = defOf(c, op), mods = chargedAttack(def, st, withExtra(skillMods(bbOf(def, c, st), def.extra?.hitScale, def.extra?.scaleKey), def)), beh = behaviorOf(c, st.id);
   return pushed(w, c, op, beh.attack ? beh.attack(contextOf(w, c, op), mods) : mods);
 }
 
@@ -355,37 +414,39 @@ function pushed(w, c, op, mods) {
 
 /**
  * A skill's attack mods with what its description adds (技能-9): every blocked enemy as targets, more targets, hits
- * (unless the blackboard gives them), the damage type, a status each hit gives.
+ * (unless the blackboard gives them), a status each hit gives.
  * @param {AttackMods} mods @param {SkillDef} def @returns {AttackMods}
  */
 function withExtra(mods, def) {
   const a = def.extra?.attack;
   if (!a) return mods;
   const times = a.times && !('times' in def.bb) && !('attack@times' in def.bb) ? a.times : mods.times;
-  return hitExtra({ ...mods, times, ...(a.blocked ? { blocked: true } : {}), ...(a.more ? { more: a.more } : {}), ...(a.type ? { type: a.type } : {}) }, def);
+  return hitExtra({ ...mods, times, ...(a.blocked ? { blocked: true } : {}), ...(a.more ? { more: a.more } : {}) }, def);
 }
 
 /**
  * An attack's mods with what a skill's description says its hits do (技能-9): a status, timed modifiers on the target,
- * the operator's HP back, 元素损伤 — for every attack of a passive skill's operator too.
+ * the operator's HP back, 元素损伤, the damage type — for every attack of a passive skill's operator too.
  * @param {AttackMods} mods @param {SkillDef} def @returns {AttackMods}
  */
 function hitExtra(mods, def) {
   const a = def.extra?.attack;
   if (!a) return mods;
   return { ...mods, ...(a.hitStatus ? { hitStatus: a.hitStatus } : {}), ...(a.hitDebuff ? { hitDebuff: a.hitDebuff } : {}), ...(a.selfHeal ? { selfHeal: a.selfHeal } : {}),
-    ...(a.element && a.epScale ? { element: a.element, epScale: a.epScale } : {}), ...(a.displace ? { displace: a.displace } : {}) };
+    ...(a.element && a.epScale ? { element: a.element, epScale: a.epScale } : {}), ...(a.element && a.epRatio ? { element: a.element, epRatio: a.epRatio } : {}),
+    ...(a.displace ? { displace: a.displace } : {}), ...(a.type ? { type: a.type } : {}) };
 }
 
 /**
- * The attack keys of a blackboard as mods (技能-5). A plain `atk_scale` that 技能-14 claims (`hitScale` `'attack'`) is the
- * counter's or a burst's, not this attack's; `attack@atk_scale` still is. One argument keeps the old reading.
- * @param {Readonly<Record<string, number>>} bb @param {'attack'} [hitScale] @returns {AttackMods}
+ * The attack keys of a blackboard as mods (技能-5). The 倍率 is the blackboard's `scaleKey` when content says which key
+ * it is (`''`: none, the attack keeps 1); else `attack@atk_scale`, then the plain `atk_scale` — which 技能-14 may
+ * claim (`hitScale` `'attack'`) for the counter or a burst. One argument keeps the old reading.
+ * @param {Readonly<Record<string, number>>} bb @param {'attack'} [hitScale] @param {string} [scaleKey] @returns {AttackMods}
  */
-export function skillMods(bb, hitScale) {
-  const plain = hitScale === 'attack' ? undefined : bb.atk_scale;
+export function skillMods(bb, hitScale, scaleKey) {
+  const scale = scaleKey === undefined ? bb['attack@atk_scale'] ?? (hitScale === 'attack' ? undefined : bb.atk_scale) : bb[scaleKey];
   return {
-    scale: plain ?? bb['attack@atk_scale'] ?? 1, times: Math.max(1, bb.times ?? bb['attack@times'] ?? 1),
+    scale: scale ?? 1, times: Math.max(1, bb.times ?? bb['attack@times'] ?? 1),
     targets: Math.max(1, bb.max_target ?? bb['attack@max_target'] ?? 1), skill: true,
   };
 }
