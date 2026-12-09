@@ -6991,5 +6991,12 @@
     "statement": "自动技能在即将攻击时发动之后，再按能否普通攻击查一次（mayAttack：特性不攻击、任何来源的 noAttack 标记、只在技能期间攻击而技能并未运行）：不能攻击，或干员已经倒下时，到期的那一下不打出，攻击间隔不因此重新计。",
     "basis": "PRTS「技能」只说自动触发「在满足给定条件后自动触发」，没有写技能开始的那一帧已经到期的攻击打不打出。Stronghold 的 updateAlly 在 onAboutToAttack 之后重读档案，noAttack 或单位已倒下则返回，不 performAttack，也不把 atkCd 设为攻击间隔（兼容-5 所引 server/sim/ai.js 122–129 行；lifecycle.js 105–106 行先 tick 技能，技能在这一拍结束则同一拍可以攻击）。引擎复查的是 mayAttack，比只重读档案的 noAttack 宽：别的来源的 noAttack、只在技能中攻击的干员也算。官方依据没有查到。",
     "status": "待查证"
+  },
+  {
+    "id": "INF-1232",
+    "clause": "职业-8",
+    "statement": "档案改余震次数时，引擎用的次数不超过 10。实战数据里最多是 4 次：迷迭香二技能的 add_times 为 2，叠在 BOM-X 的 attack@times 3（shockTimes 3，余震 2 次）上得到 shockTimes 5，即 4 次余震。10 留有余量，免得 impact 按次数造数组时过长。",
+    "basis": "character_table 迷迭香特性 attack@times 为 2，模组各级 attack@times 为 3，二技能各级 blackboard 的 add_times 为 2。Stronghold v0.3.1 professions.js 491 行的余震次数没有上限。上限是为了档案写入一个很大的数时攻击结算仍然可结束。",
+    "status": "待查证"
   }
 ]

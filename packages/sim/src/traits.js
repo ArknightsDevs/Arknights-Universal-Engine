@@ -240,6 +240,48 @@ export function funnelNow(w, c, op) {
 }
 
 /**
+ * The buff a kit's profile uses to override one attack's splash radius and aftershock count (职业-8, 兼容-4). `value` ≥ 0
+ * is the radius; `n` ≥ 0 is the count. Either below 0 leaves that part of the trait alone. No behaviour: it is only read.
+ */
+export const SHOCK_BUFF = 'profileShock';
+
+/**
+ * Most aftershocks a profile override may ask for (职业-8, INF-1232). The most an operator reaches is 4: 迷迭香 S2
+ * adds `add_times` 2 to BOM-X `attack@times` 3 (shockTimes 5, four aftershocks). 10 leaves headroom so `impact`'s
+ * `Array.from` stays small when a kit writes a huge `shockTimes`. Stronghold's formula has no cap.
+ */
+export const SHOCK_COUNT_CAP = 10;
+
+/** The override buff, if the unit has one. @param {Unit} u @returns {import('./types.js').Buff | null} */
+function shockBuff(u) {
+  return u.buffs.find((b) => b.key === SHOCK_BUFF) ?? null;
+}
+
+/**
+ * The splash an attack uses (职业-8): a `profileShock` buff with `value` ≥ 0 replaces the radius of a splash the attack
+ * already has. Scale, ground and side stay. No splash stays none — the buff does not create one.
+ * @param {Unit} a @param {TraitDef['splash']} splash @returns {TraitDef['splash']}
+ */
+export function splashNow(a, splash) {
+  if (!splash) return splash;
+  const b = shockBuff(a);
+  return b && b.value >= 0 ? { ...splash, radius: b.value } : splash;
+}
+
+/**
+ * How many aftershocks an attack has (职业-8): when it already has one (`aftershock` > 0), a `profileShock` buff with
+ * `n` ≥ 0 is that count, and not above {@link SHOCK_COUNT_CAP}. Otherwise the trait's count. A unit with no aftershock
+ * does not gain one. The trait's own count is not capped.
+ * @param {Unit} a @param {number} aftershock @param {number} count @returns {number}
+ */
+export function aftershockCount(a, aftershock, count) {
+  if (!(aftershock > 0)) return count;
+  const b = shockBuff(a);
+  if (!b || b.n < 0) return count;
+  return b.n > SHOCK_COUNT_CAP ? SHOCK_COUNT_CAP : b.n;
+}
+
+/**
  * What an operator's trait behaviour makes of the 生命回复速度 its regeneration aura gives an operator (职业-6: `regen`), as a
  * function of the operator and the amount; null without one.
  * @param {World} w @param {Content} c @param {Unit} op @returns {((target: Unit, amount: number) => number) | null}

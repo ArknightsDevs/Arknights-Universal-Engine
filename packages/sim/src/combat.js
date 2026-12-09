@@ -28,7 +28,7 @@ import { palsyInterrupts, inflict } from './status.js';
 import { draw } from './rng.js';
 import { dealEpFrom, rampageAttack, restoreEp } from './elements.js';
 import { mayAttack, healsNow, healerNow, inSkill, skillIdle, holdFrames, modeMods, releaseEnergy, healOrder, funnelScale, fortressTargets, fortressSplash } from './modes.js';
-import { traitOf, traitOfDef, traitTargets, traitHit, traitKill, traitDealt, traitAsk, traitSkip, summonHeld, dollNow } from './traits.js';
+import { traitOf, traitOfDef, traitTargets, traitHit, traitKill, traitDealt, traitAsk, traitSkip, summonHeld, dollNow, splashNow, aftershockCount } from './traits.js';
 import { timingOf, windupFrames, shoots, launch, flyShots, boomerangOut, PALSY_CUT_FRAMES } from './swing.js';
 import { talentSp, hurtAttackSp } from './talentfx.js';
 import { epHealMul } from './talentmore.js';
@@ -370,10 +370,11 @@ function facilityHit(t, load) {
 function loadFor(w, c, a, t, load) {
   const hit = facilityHit(t, load);
   if (a.kind !== KIND.OPERATOR) return hit;
-  const tr = traitOf(c, a);
+  const tr = traitOf(c, a), splash = splashNow(a, tr.skillSplash && inSkill(a) ? tr.skillSplash : tr.splash);
+  const shocks = aftershockCount(a, tr.aftershock, tr.aftershocks);
   return {
-    ...hit, amount: hit.amount * traitScale(w, c, a, t) * funnelScale(w, c, a, t), splash: tr.skillSplash && inSkill(a) ? tr.skillSplash : tr.splash, aftershock: tr.aftershock, chain: chainNow(a, tr), ...typeVsBlocked(w, c, a, t, ownsSkill),
-    ...(tr.aftershocks !== 1 ? { aftershocks: tr.aftershocks } : {}),
+    ...hit, amount: hit.amount * traitScale(w, c, a, t) * funnelScale(w, c, a, t), splash, aftershock: tr.aftershock, chain: chainNow(a, tr), ...typeVsBlocked(w, c, a, t, ownsSkill),
+    ...(shocks !== 1 ? { aftershocks: shocks } : {}),
     ...(tr.packed ? { packed: tr.packed } : {}),
     ...(tr.hitMul !== 1 ? { split: tr.hitMul } : {}),
   };
@@ -408,6 +409,16 @@ function splashOf(w, t, s) {
 }
 
 /**
+ * Who a splash reaches on this hit (职业-8). An aftershock whose radius is 0 uses 1 — Stronghold's `splashRadius || 1`
+ * (professions.js) — while the main hit keeps 0, so it splashes no one off the point.
+ * @param {World} w @param {Unit} t @param {import('./types.js').Splash | null | undefined} s @param {Unit[]} around @param {boolean} shock
+ */
+function shockRing(w, t, s, around, shock) {
+  if (!shock || !s || s.radius > 0) return around;
+  return splashOf(w, t, { ...s, radius: 1 });
+}
+
+/**
  * An attack reaching its target (攻击-2, 攻击-3, 职业-8, 职业-17): the target takes the hits; with a splash every other
  * enemy around it takes them at the splash's share; an aftershock repeats both at its share of the amount. An attack
  * whose splash reaches enough enemies, the target's included, hits at the trait's 倍率 for that.
@@ -419,7 +430,7 @@ export function impact(w, c, src, t, load) {
   for (const k of load.aftershock ? [1, ...Array.from({ length: load.aftershocks ?? 1 }, () => /** @type {number} */ (load.aftershock))] : [1]) {
     const shock = k === 1 ? {} : { hit: /** @type {const} */ ('aftershock') };
     if (t.hp > 0) hitTarget(w, c, src, t, { ...load, amount: amount * k, ...shock });
-    for (const u of around) if (u.hp > 0) hitTarget(w, c, src, u, { ...load, amount: amount * k * (s?.scale ?? 1), hit: 'splash', ...shock });
+    for (const u of shockRing(w, t, s, around, k !== 1)) if (u.hp > 0) hitTarget(w, c, src, u, { ...load, amount: amount * k * (s?.scale ?? 1), hit: 'splash', ...shock });
   }
   if (load.chain) jumpHits(w, c, src, t, load);
 }
@@ -535,7 +546,9 @@ function selfHeal(w, c, a, reached) {
  * @param {{ load: Load, heals: boolean, area: 'cross' | 'square' | null, share: number, direct: boolean, through: boolean }} how
  */
 function deliver(w, c, a, t, how) {
-  const far = how.heals ? null : fortressSplash(c, a, t), load = far ? { ...loadFor(w, c, a, t, how.load), splash: far } : loadFor(w, c, a, t, how.load);
+  const far = how.heals ? null : fortressSplash(c, a, t), built = loadFor(w, c, a, t, how.load);
+  // A fortress ranged splash replaces the trait's after loadFor (职业-12); the profile's radius still applies to it (职业-8).
+  const load = far ? { ...built, splash: splashNow(a, far) } : built;
   if (how.heals) heals(w, c, a, t, { load, jumps: load.chain ? chainOf(w, c, t, load.chain, { heals: true, antiAir: true }) : [] });
   else if (how.area) for (const u of areaOf(w, a, t, how.area, how.through)) hitTarget(w, c, a, u, u === t ? load : { ...load, amount: load.amount * how.share, hit: 'splash' });
   else if (far || (shoots(c, a, how.heals) && !how.direct)) launch(w, a, t, a.kind === KIND.OPERATOR ? { ...load, boomerang: traitOf(c, a).boomerang } : load);
