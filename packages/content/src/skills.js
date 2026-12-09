@@ -6,6 +6,16 @@ import { skills } from '@aue/sim';
 import rangeTable from '../data/ranges.json' with { type: 'json' };
 import { textExtra } from './skilltext.js';
 import { textExtra2 } from './skilltext2.js';
+import { hitStatusOf } from './hitstatus.js';
+import { scaleKeyOf, pushOnAttack } from './attackscale.js';
+import { batModsOf } from './batmode.js';
+import { namedStatMods } from './statkeys.js';
+import { strikeExtra, strikeNotes, instantOf, withoutStrikes } from './strike.js';
+import { repeatOf } from './repeats.js';
+import { attackPhraseOf, otherSubject } from './attackphrase.js';
+import { skillNotes } from './skillnotes.js';
+import { passiveSeconds } from './passivetime.js';
+import { chargedOf } from './chargedskill.js';
 
 /** @typedef {import('@aue/sim').SkillDef} SkillDef @typedef {import('@aue/sim').SkillBehavior} SkillBehavior */
 
@@ -35,13 +45,13 @@ export function skillDefOf(id, level) {
   const type = level.skillType;
   if (type !== 'AUTO' && type !== 'MANUAL' && type !== 'PASSIVE') throw new RangeError(`skill ${id}: unknown skillType ${type}`);
   const sp = /** @type {Record<string, 'time' | 'attack' | 'hurt'>} */ (SP_TYPES)[String(level.spData.spType)] ?? 'none';
-  const bb = Object.fromEntries(level.blackboard.map((b) => [b.key, b.value])), allies = alliesOf(level, bb);
+  const bb = Object.fromEntries(level.blackboard.map((b) => [b.key, b.value])), allies = alliesOf(level, bb), ex = strikeNotes(id, skillNotes(id, bb, textOf(level), extraOf(level, ownMods(level, bb, allies.keys, id))));
   return {
     id, type, sp, cost: level.spData.spCost, init: level.spData.initSp, charges: Math.max(1, level.spData.maxChargeTime),
-    duration: level.duration, ammo: level.durationType === 'AMMO', bb,
-    stoppable: level.stoppable ?? CLOSABLE.test(level.description ?? ''), ...rangeOf(level), ...extraOf(level, ownMods(level, bb, allies.keys)),
+    duration: passiveSeconds(level, bb, plainOf(level)) || level.duration, ammo: level.durationType === 'AMMO', bb,
+    stoppable: level.stoppable ?? CLOSABLE.test(level.description ?? ''), ...rangeOf(level), ...ex,
     ...foreverOf(level), ...spendOf(level, bb), ...(allies.def ? { allies: allies.def } : {}), ...alchemyOf(level, bb),
-    ...dollSwitchOf(level),
+    ...dollSwitchOf(level), ...instantOf(level, bb, ex.extra), ...chargedOf(level, bb),
   };
 }
 
@@ -196,10 +206,11 @@ const OWN = Object.freeze(/** @type {Record<string, [string, string?]>} */ ({ at
 
 /**
  * The modifiers a description changes of the generic effect's (技能-5): a key it gives other units (技能-11) is none of
- * the operator's — its modifier 0 —; `atk`, `def` or `max_hp` shown without a percent (「生命上限+{max_hp}」) is 直接加算.
- * @param {SkillLevel} level @param {Record<string, number>} bb @param {string[]} others @returns {Record<string, number>}
+ * the operator's — its modifier 0 —; `atk`, `def` or `max_hp` shown without a percent (「生命上限+{max_hp}」) is 直接加算; the
+ * attributes a namespaced key gives it (statkeys.js) and the way `base_attack_time` changes its interval (batmode.js).
+ * @param {SkillLevel} level @param {Record<string, number>} bb @param {string[]} others @param {string} id the skill's id @returns {Record<string, number>}
  */
-function ownMods(level, bb, others) {
+function ownMods(level, bb, others, id) {
   /** @type {Record<string, number>} */
   const mods = {}, raw = level.description ?? '';
   for (const k of others) if (OWN[k]) mods[OWN[k][0]] = 0;
@@ -208,7 +219,7 @@ function ownMods(level, bb, others) {
     const shown = [...raw.matchAll(new RegExp(`\\{-?${k}(?::([^}]*))?\\}`, 'g'))];
     if (shown.length && shown.every((m) => !(m[1] ?? '').includes('%'))) Object.assign(mods, { [pct]: 0, [flat]: bb[k] });
   }
-  return mods;
+  return Object.assign(mods, batModsOf(id, bb), namedStatMods(textOf(level), bb), writtenExtend(level, bb));
 }
 
 /** Chinese numerals of extra targets and hits (技能-9). */
@@ -220,51 +231,33 @@ const UNDYING = /^技能持续期间内干员的生命值(?:始终)?不会低于
 /**
  * One sentence of a description as what it adds (技能-9), or null for a sentence it does not read.
  * @param {string} s the sentence, its placeholders as {key} @param {Record<string, number>} bb
+ * @param {boolean} [others] an earlier clause of its sentence is about another unit (a summon): what it says of attacks is not the operator's
  * @returns {{ mods?: Record<string, number>, flags?: Record<string, boolean>, attack?: NonNullable<SkillDef['extra']>['attack'] } | null}
  */
-function phraseOf(s, bb) {
+function phraseOf(s, bb, others = false) {
   let m;
   if (s === '同时攻击阻挡的所有敌人') return { attack: { blocked: true } };
   if ((m = /^(?:每次攻击)?额外攻击(一|两|1|2)(?:个|名)(?:目标|敌人)$/.exec(s))) return { attack: { more: COUNT[m[1]] } };
   if ((m = /^攻击变为(二|三|2|3)(?:连击|连射)$/.exec(s))) return { attack: { times: COUNT[m[1]] } };
-  if (/^(?:普通攻击造成法术伤害|伤害类型变为法术|(?:每次)?攻击造成相当于攻击力\{(?:attack@)?atk_scale\}的法术伤害)$/.test(s)) return { attack: { type: 'arts' } };
-  if ((m = /^(?:且|并)?(?:攻击(?:会)?使|(?:并)?(?:使|令)(?:命中|击中))目标(晕眩|停顿)\{((?:attack@)?(?:stun|sluggish))\}秒$/.exec(s)) && Number.isFinite(bb[m[2]])) {
-    return { attack: { hitStatus: { key: m[1] === '晕眩' ? 'stun' : 'sluggish', seconds: bb[m[2]] } } };
-  }
+  if (repeatOf(s)) return { attack: { times: repeatOf(s) } };
+  const own = others ? null : attackPhraseOf(s, bb);
+  if (own) return own;
   if ((m = /^(?:并)?获得\{prob\}的?物理(和法术)?闪避$/.exec(s)) && Number.isFinite(bb.prob)) return { mods: { dodgePhys: bb.prob, ...(m[1] ? { dodgeArts: bb.prob } : {}) } };
   if (s === '阻挡数变为0') return { mods: { blockCntMul: 0 } };
   if (s === '防御力降至0') return { mods: { defMul: 0 } };
   if (UNDYING.test(s)) return { flags: { undying: true } };
-  return hitPhraseOf(s, bb);
-}
-
-/** A status's word in a description (技能-9). @type {Record<string, NonNullable<import('@aue/sim').skills.AttackMods['hitStatus']>['key']>} */
-const STATUS_WORD = { 晕眩: 'stun', 停顿: 'sluggish', 沉睡: 'sleep', 寒冷: 'cold', 恐惧: 'fear' };
-/** An element's 损伤 in a description (技能-9, 元素-1). @type {Record<string, NonNullable<import('@aue/sim').skills.AttackMods['element']>>} */
-const ELEMENT_WORD = { 神经: 'SANITY', 侵蚀: 'WATER', 灼燃: 'FIRE', 凋亡: 'DARK', 狂躁: 'ANGER' };
-
-/**
- * One sentence about what the skill's attacks do to their targets or to the operator (技能-9), or null: 失去特殊能力
- * (沉默), 寒冷, 沉睡 on each hit; a chance of a status; the operator's own HP back for each attack; the 元素损伤 each hit
- * carries (a share of its attack).
- * @param {string} s @param {Record<string, number>} bb
- * @returns {{ attack: NonNullable<NonNullable<SkillDef['extra']>['attack']> } | null}
- */
-function hitPhraseOf(s, bb) {
-  let m;
-  const has = (/** @type {string} */ k) => Number.isFinite(bb[k]);
-  if ((m = /^(?:攻击后?|并)?使?(?:命中)?目标失去特殊能力\{((?:attack@)?silence)\}秒$/.exec(s)) && has(m[1])) return { attack: { hitStatus: { key: 'silence', seconds: bb[m[1]] } } };
-  if ((m = /^攻击对目标造成\{((?:attack@)?cold)\}秒寒冷$/.exec(s)) && has(m[1])) return { attack: { hitStatus: { key: 'cold', seconds: bb[m[1]] } } };
-  if ((m = /^(?:下一?次攻击|攻击)使(?:敌人|目标)陷入沉睡\{((?:attack@)?sleep)\}秒$/.exec(s)) && has(m[1])) return { attack: { hitStatus: { key: 'sleep', seconds: bb[m[1]] } } };
-  if ((m = /^(?:另外还|每次攻击)?有\{((?:attack@)?prob)\}的?(?:概率|几率)使(?:目标|其)(晕眩|停顿|沉睡|寒冷|恐惧)\{((?:attack@)?(?:stun|sluggish|sleep|cold|fear))\}秒$/.exec(s))
-    && has(m[1]) && has(m[3])) return { attack: { hitStatus: { key: STATUS_WORD[m[2]], seconds: bb[m[3]], prob: bb[m[1]] } } };
   return effectPhraseOf(s, bb);
 }
+
+/** An element's 损伤 in a description (技能-9, 元素-1). @type {Record<string, NonNullable<import('@aue/sim').skills.AttackMods['element']>>} */
+const ELEMENT_WORD = { 神经: 'SANITY', 侵蚀: 'WATER', 灼燃: 'FIRE', 凋亡: 'DARK', 狂躁: 'ANGER' };
+/** 元素损伤 of a share of the damage the hit did (技能-9): 「附带造成法术伤害{ep_damage_ratio}的凋亡损伤」, 「并额外造成相当于物理伤害{…}的侵蚀损伤」. */
+const EP_OF_DAMAGE = /(?:附带造成|附带|额外造成|并造成)(?:相当于)?(?:法术|物理)?伤害\{((?:attack@)?ep_damage_ratio)\}的(神经|侵蚀|灼燃|凋亡|狂躁)损伤/u;
 
 /**
  * One sentence about what else the skill's attacks do (技能-9), or null: the operator's own HP back for each attack; a
  * push or pull of the blackboard's `force` (`attack@force`) on each target; the 元素损伤 each
- * hit carries.
+ * hit carries — a share of its attack, or of the damage it did.
  * @param {string} s @param {Record<string, number>} bb
  * @returns {{ attack: NonNullable<NonNullable<SkillDef['extra']>['attack']> } | null}
  */
@@ -276,6 +269,7 @@ function effectPhraseOf(s, bb) {
     const pull = /拖拽|牵引|拉至/.test(m[4]), along = !pull && !!(m[1] || m[3]);
     return { attack: { displace: { pull, force, ...(along ? { along: true } : {}) } } };
   }
+  if ((m = EP_OF_DAMAGE.exec(s)) && has(m[1])) return { attack: { element: ELEMENT_WORD[m[2]], epRatio: bb[m[1]] } };
   if ((m = /造成相当于攻击力\{(?:attack@)?atk_scale\}的(法术|物理)伤害并附带\{((?:attack@)?ep_damage_ratio)\}攻击力的(神经|侵蚀|灼燃|凋亡|狂躁)损伤$/.exec(s)) && has(m[2])) {
     return { attack: { element: ELEMENT_WORD[m[3]], epScale: bb[m[2]], ...(m[1] === '法术' ? { type: /** @type {const} */ ('arts') } : {}) } };
   }
@@ -286,7 +280,7 @@ function effectPhraseOf(s, bb) {
  * A push or pull a sentence says the skill's hits make (技能-9): an optional way along the operator's facing (「往攻击方向」
  * 「朝部署方向」「向前」), a 力度 word, and 推开、推动、弹开、击退 (a push) or 拖拽、牵引、拉至面前 (a pull).
  */
-const DISPLACE = /(往攻击方向|朝部署方向|向前)?(微小力|小力|中等力度|中力|较大力|大力|特大力)地?(往攻击方向|朝部署方向|向前)?(推开|推动|弹开|击退|拖拽至面前|牵引至面前|拉至面前)/u;
+const DISPLACE = /(往攻击方向|朝部署方向|向前)?(微小力|小力|中等力度|中力|较大力度|较大力|大力|特大力)地?(往攻击方向|朝部署方向|向前)?(推开|推动|弹开|击退|拖拽至面前|牵引至面前|拉至面前)/u;
 
 /** An attribute a hit lowers for some seconds (技能-9): its word, its key, its modifier as a share and as a number. */
 const DEBUFF_ATTR = Object.freeze([['防御力', 'def', 'defPct', 'defFlat'], ['移动速度', 'move_speed', 'movePct', 'movePct'], ['攻击速度', 'attack_speed', 'aspd', 'aspd'], ['攻击力', 'atk', 'atkPct', 'atkFlat']]);
@@ -324,14 +318,29 @@ function extraOf(level, own) {
   const bb = Object.fromEntries(level.blackboard.map((b) => [b.key, b.value])), hit = hitDebuffOf(level, bb);
   // what closing the skill does (「主动关闭技能时……」) is not what its attacks do
   const said = plainOf(level).split(/[。；\n]/).filter((seg) => !/关闭技能时/.test(seg)).join('。');
-  const parts = said.split(/[，。；\n]/).map((s) => phraseOf(s.trim(), bb)).filter((p) => p !== null);
+  // the clauses a start strike took (技能-16) are what it does, not what the skill's attacks do
+  const kept = withoutStrikes(level, bb, said);
+  // a clause of a sentence that starts with another unit (a summon) says what that unit does (技能-9)
+  const parts = kept.split(/[。；\n]/).flatMap((sentence) => {
+    const clauses = sentence.split('，');
+    return clauses.map((s, i) => phraseOf(s.trim(), bb, clauses.slice(0, i).some(otherSubject)));
+  }).filter((p) => p !== null);
   const mods = Object.assign({ ...own, ...selfZeros(hit.keys) }, ...parts.map((p) => p.mods ?? {}));
   const flags = Object.assign({}, ...parts.map((p) => p.flags ?? {}));
-  const attack = Object.assign({}, ...parts.map((p) => p.attack ?? {}), hit.debuff ? { hitDebuff: hit.debuff } : {});
+  // 技能-14 and 技能-15 read the sentences 技能-9 leaves, on the same text (closing-skill segments already gone).
+  const texts = textExtra(level, bb, said), texts2 = textExtra2(level, bb, said);
+  // kindOf gets the fields it gets from skillDefOf (what the level gives, the text's heal of allies on attack, a start strike
+  // that makes the skill instant), so the kind here is the skill's own
+  const kind = skills.kindOf(/** @type {SkillDef} */ (/** @type {unknown} */ ({ type: level.skillType, ammo: level.durationType === 'AMMO', duration: level.duration, bb,
+    ...foreverOf(level), ...alchemyOf(level, bb), ...dollSwitchOf(level), ...instantOf(level, bb, { ...texts, ...strikeExtra(level, bb, said, texts) }),
+    extra: { ...texts, ...texts2 } })));
+  const attack = pushOnAttack(level, DISPLACE, Object.assign({}, ...parts.map((p) => p.attack ?? {}), hitStatusOf(kept, bb, kind), hit.debuff ? { hitDebuff: hit.debuff } : {}));
   const has = (/** @type {object} */ o) => Object.keys(o).length > 0;
-  // 技能-14 reads the sentences 技能-9 leaves, on the same text (closing-skill segments already gone).
-  const extra = { ...(has(mods) ? { mods } : {}), ...(has(flags) ? { flags } : {}), ...(has(attack) ? { attack } : {}), ...textExtra(level, bb, said) };
-  Object.assign(extra, textExtra2(level, bb, said)); // 技能-15, on the same text
+  const extra = { ...(has(mods) ? { mods } : {}), ...(has(flags) ? { flags } : {}), ...(has(attack) ? { attack } : {}), ...texts };
+  Object.assign(extra, texts2);
+  Object.assign(extra, strikeExtra(level, bb, said, extra)); // 技能-16, on the same text
+  // 技能-5: which key is the attack's multiplier — after 技能-16, whose strike may take the plain atk_scale
+  Object.assign(extra, scaleKeyOf(level, bb, extra.hitScale === 'attack'));
   return has(extra) ? { extra } : {};
 }
 
@@ -340,23 +349,50 @@ const SELF_MOD = { def: 'defPct', move_speed: 'movePct', attack_speed: 'aspd', a
 /** The operator's own modifiers of keys a description gives its targets: 0 (技能-5, 技能-9). @param {string[]} keys */
 const selfZeros = (keys) => Object.fromEntries(keys.filter((k) => k in SELF_MOD).map((k) => [SELF_MOD[k], 0]));
 
-/** A description that says the attack range changes (技能-8). */
-const NEW_RANGE = /攻击范围(?:扩大|改变|缩小)/u;
+/**
+ * A description that says the attack range changes (技能-8): 攻击范围 or 攻击距离 (not 攻击范围内 or 攻击范围外), then in the
+ * same clause a word of change — 扩大 (also 更加扩大, 与溅射范围一起扩大), 增大, 改变, 改为, 缩小, 缩短, 加长, 延长 — or a
+ * written 「+N」. A 「+{key}」 is the blackboard's attack distance (技能-5), not this.
+ */
+const NEW_RANGE = /攻击(?:范围|距离)(?![内外])[^，。；\n]{0,12}?(?:扩大|增大|改变|改为|缩小|缩短|加长|延长|[+＋]\d)/u;
 /** A description that says the attack range reaches the whole map (技能-8). */
 const WHOLE_MAP = /攻击范围扩大至整个战场/u;
+/** The words after which a line is about a later use or a charged attack, not about the skill itself (技能-8). */
+const LATER = /第二次|蓄力|下次|及以后/u;
+/**
+ * The description of a level as it holds for its first use (技能-8): each line cut where it turns to a later use or a charge.
+ * What comes before the cut is the skill's own (「攻击范围扩大，……蓄力额外效果：……」), what comes after is not.
+ * @param {SkillLevel} level
+ */
+function firstUse(level) {
+  return textOf(level).split('\n').map((line) => { const at = line.search(LATER); return at < 0 ? line : line.slice(0, at); }).join('\n');
+}
 
 /**
  * A skill level's attack range while it runs (技能-8): the whole map when its description says so; the level's range
- * (range_table, 干员-8) when the description says the attack range grows, changes or shrinks; else none.
+ * (range_table, 干员-8) when the description says the attack range or distance grows, changes, shrinks or gets longer or
+ * shorter and the level has a range id; else none. What is said of a later use or a charge is not read: the range id is the
+ * range of the first use (or of none), and a kit that sets the range for the later ones would be shadowed by it.
  * @param {SkillLevel} level @returns {{ rangeAll?: true, range?: { row: number, col: number }[] }}
  */
 function rangeOf(level) {
-  const text = (level.description ?? '').replace(/<[^>]*>/g, '');
+  const text = firstUse(level);
   if (WHOLE_MAP.test(text)) return { rangeAll: true };
   if (!NEW_RANGE.test(text) || !level.rangeId) return {};
   const cells = /** @type {Record<string, { row: number, col: number }[]>} */ (rangeTable.ranges)[level.rangeId];
   if (!cells) throw new RangeError(`no range ${level.rangeId}`);
   return { range: cells };
+}
+
+/**
+ * 「攻击距离+N」 written as a number in a level with no range id and no `ability_range_forward_extend` (技能-8): the skill adds
+ * N to the attack distance (`rangeExtend`, as the blackboard's key does). What is said of a later use or a charge is not read.
+ * @param {SkillLevel} level @param {Record<string, number>} bb @returns {{ rangeExtend?: number }}
+ */
+function writtenExtend(level, bb) {
+  if (level.rangeId || Number.isFinite(bb.ability_range_forward_extend)) return {};
+  const m = /攻击距离[+＋](\d+)(?![\d.])/u.exec(firstUse(level));
+  return m ? { rangeExtend: Number(m[1]) } : {};
 }
 
 /** 生命回复 (skcom_heal_self): heals the operator for heal_scale of its maximum HP at once. @type {SkillBehavior} */

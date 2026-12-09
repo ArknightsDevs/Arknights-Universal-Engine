@@ -128,34 +128,53 @@
  */
 
 /**
+ * A status each hit of an attack gives its target (技能-9): its `seconds`, at a chance `prob`; `main` seconds instead on the
+ * attack's main target (not on one splashed, shocked or jumped to; with `seconds` 0 only on that one); not on a target that
+ * already holds the flag `unless`; `value` its strength.
+ * @typedef {{ key: import('./status.js').StatusKey, seconds: number, prob?: number, main?: number, unless?: 'sleep', value?: number }} HitStatus
+ */
+/**
  * What a skill's description adds (技能-9, 技能-14): modifiers and flags while it runs; and for its attacks, every enemy the operator blocks
  * as targets, `more` targets than it would have, `times` hits, the damage type, a status each hit gives (at a chance
  * `prob`), modifiers each hit gives its target for some seconds (`hitDebuff`), the operator's own HP back for each attack
- * (`selfHeal`, a share of its maximum), the 元素损伤 each hit carries (`element`, `epScale` × its attack), a push or
- * pull of 力度 `force` on each target (`displace`; along the operator's facing for `along`).
- * 技能-14, read from other sentences: `counter` while the skill runs, a `barrier` gained as it starts, `bursts` at the
- * start or the end, `selfStun` when it ends, `allyHeal` for a friendly unit. `hitScale` `'attack'` means a plain
- * `atk_scale` belongs to the counter or the burst, so the attack's scale is `attack@atk_scale`.
+ * (`selfHeal`, a share of its maximum), the 元素损伤 each hit carries (`element`, `epScale` × its attack, or `epRatio` ×
+ * the HP the hit took), a push or pull of 力度 `force` on each target (`displace`; along the operator's facing for `along`).
+ * A hit's status is a `HitStatus`; its modifiers' `flags` are the flags of that buff.
+ * 技能-14, read from other sentences: `counter` while the skill runs, a `barrier` gained as it starts, `selfStun` when it ends,
+ * `allyHeal` for a friendly unit, and `bursts`: hits on the enemies around the operator (技能-14, 技能-16) `at` the start or the end of the
+ * skill, or each `every.seconds` while it runs, the first one `every.first` seconds after it starts. A burst reaches the enemies in
+ * the cells of the skill's range or in the attack range (`where`), the first `most` of them (the farthest first for `order`; flying ones too
+ * in the attack range with `fly`), the ground ones only (`ground`) — or, with `around`, those within that many tiles of the nearest ground
+ * enemy in the attack range; each takes `times` hits (each of `type`, then of `then`; a ×`air` on a flying one, a share of its 防御
+ * ignored by `ignoreDef`), then a push or pull (`displace`), timed modifiers (`debuff`) and `status`es — those first when `first` is
+ * set, one only for an enemy that held the status `ifHas` before. A start burst with `hold` keeps its skill running for that many
+ * seconds once it has pulled an enemy (技能-16). `hitScale` `'attack'` means a plain
+ * `atk_scale` belongs to the counter or the burst, so the attack's scale is `attack@atk_scale`. `scaleKey` is the
+ * blackboard key the attack's 倍率 comes from when the description says which (技能-5): `''` for none, so it keeps 1.
  * 技能-15: no new attacks while it runs (`stopAttack`; its first `seconds` only, when given) or for `seconds` once it ends
  * (`stopAfter`); `costGain`, `cost` each `every` seconds while it runs, `steps` times (`plain`: those are the blackboard's
  * own `interval` and `cost`, so that `cost` is not also gained at the start); `selfLoss`, HP lost as it starts (`ratio` of
  * its HP, or of its maximum with `ofMax`); `opening`, what it does to enemies as it starts — those in its attack range
  * (`most`: the first that many it would attack), or those it blocks — a hit of `scale` × its attack, then statuses. An
  * opening hit's plain `atk_scale` is claimed by `hitScale` too.
- * @typedef {{ mods?: Record<string, number>, flags?: Record<string, boolean>, attack?: { blocked?: boolean, more?: number, times?: number, type?: DamageType,
- *   hitStatus?: { key: import('./status.js').StatusKey, seconds: number, prob?: number }, hitDebuff?: { seconds: number, mods: Record<string, number> },
- *   selfHeal?: number, element?: import('./elements.js').Element, epScale?: number,
+ * @typedef {{ mods?: Record<string, number>, flags?: Record<string, boolean>, attack?: { blocked?: boolean, more?: number, times?: number, type?: DamageType, typeBlocked?: DamageType,
+ *   hitStatus?: HitStatus, hitDebuff?: { seconds: number, mods: Record<string, number>, flags?: Record<string, boolean> },
+ *   selfHeal?: number, element?: import('./elements.js').Element, epScale?: number, epRatio?: number,
  *   displace?: { pull: boolean, force: number, along?: boolean } },
  *   counter?: { scale: number, stat: 'atk' | 'def', type: DamageType, around?: boolean, ground?: boolean, cooldown?: number,
  *     element?: import('./elements.js').Element, epScale?: number, silence?: number },
  *   barrier?: { ratio: number, seconds: number, decay?: boolean, type?: 'phys', cap?: number, tied?: boolean },
- *   bursts?: { at: 'start' | 'end', scale: number, type: DamageType, where: 'attack' | 'cells', range?: Cell[] }[],
+ *   bursts?: { at: 'start' | 'end' | 'every', scale: number, type?: DamageType, where: 'attack' | 'cells', range?: Cell[], most?: number, order?: 'farthest', ground?: boolean,
+ *     every?: { seconds: number, first: number }, fly?: boolean, first?: boolean, around?: number, then?: DamageType, hold?: number,
+ *     times?: number, air?: number, ignoreDef?: { pct?: number, flat?: number }, status?: { key: import('./status.js').StatusKey, seconds: number, ifHas?: string }[],
+ *     debuff?: { seconds: number, mods: Record<string, number> }, displace?: { pull: boolean, force: number, along?: boolean } }[],
  *   selfStun?: { seconds: number },
  *   allyHeal?: { scale: number, all?: boolean, others?: boolean, on: 'attack' | 'start', below?: number, range?: Cell[] },
  *   stopAttack?: { seconds?: number }, stopAfter?: { seconds: number }, costGain?: { every: number, cost: number, steps: number, plain?: boolean },
  *   selfLoss?: { ratio: number, ofMax?: boolean },
  *   opening?: { where: 'attack' | 'blocked', most?: number, hit?: { scale: number, type: DamageType }, status: { key: import('./status.js').StatusKey, seconds: number }[] }[],
- *   hitScale?: 'attack' }} SkillExtra
+ *   decay?: { seconds: number, keys: string[] },
+ *   hitScale?: 'attack', scaleKey?: string }} SkillExtra
  */
 /**
  * An enemy's skill (敌能-1): its name (prefabKey), first and later cooldowns in seconds, SP cost (spCost; 0 for none),
@@ -191,6 +210,16 @@
  * @property {SkillAllies} [allies] what it gives the friendly units in its attack range while it runs (技能-11)
  * @property {AlchemyDef} [alchemy] the 炼金单元 it throws as it starts; it is then an instant skill (技能-13)
  * @property {'start' | 'end'} [doll] the skill switches a 傀儡师 to its 替身 as it starts, or after it ends on its own (职业-15)
+ * @property {true} [instant] its description says it hits the enemies around the operator as it starts, and that hit has taken its
+ *   attack keys: it is an instant skill, not a next-attack one (技能-16)
+ * @property {SkillCharged} [charged] its 蓄力 part: what it does only when it starts with all its SP (技能-4)
+ */
+/**
+ * The 蓄力 part of a skill (技能-4): `keys` are the blackboard keys that only that part uses — the plain skill does not read
+ * them —; a charged start adds `mods` to the skill's modifiers, and `attack` in place of its own `scale`, `times` and status each
+ * hit gives; its seconds are `seconds` and its shots the blackboard's `ammo` key, when they are given.
+ * @typedef {{ keys: string[], mods?: Record<string, number>, attack?: { scale?: number, times?: number, hitStatus?: HitStatus }, seconds?: number,
+ *   ammo?: string }} SkillCharged
  */
 /**
  * What a skill's 炼金单元 does (技能-13). `at`: thrown at the enemies (the operator's target, else the farthest tile ahead in
@@ -404,8 +433,8 @@
  * @property {{ profession: string, seconds: number, mods: Record<string, number> } | null} deployBuff as it is deployed,
  *   `mods` for `seconds` on each operator of `profession` on the field (职业-31)
  * @property {number} fieldRegen while it is on the field, every friendly unit gains 生命回复速度 of this share of its attack (职业-31)
- * @property {{ seconds: number, mods: Record<string, number>, above?: number, aboveSeconds?: number } | null} healGives what
- *   its heals leave on the one healed for some seconds (职业-31)
+ * @property {{ seconds: number, mods: Record<string, number>, status?: TalentStatus, above?: number, aboveSeconds?: number } | null} healGives what
+ *   its heals leave on the one healed for some seconds (职业-31): modifiers, or a status
  * @property {number} groundEpHeal × the 元素损伤 its heals restore on a unit on a 低地 tile (职业-31)
  * @property {boolean} seeStealth its attack can select 隐匿 enemies (职业-31)
  * @property {{ scale: number, front?: number } | null} minDamage the least damage of its attacks' hits after the defences, × its
@@ -456,6 +485,7 @@
  * @property {{ after: number, scale: number, fragile: { value: number, seconds: number } } | null} timedBlast `after` seconds from
  *   its deployment, physical damage and 脆弱 on the enemies around it, then it retreats (职业-35)
  * @property {{ cost: number, sleep: number } | null} firstBlock the first enemy it blocks gives `cost` and sleeps (职业-35)
+ * @property {TalentStatus | null} selfStatus the status it holds from its deployment, as a talent's (职业-10: 疗养师 WAH-X 「自身获得抵抗」)
  * @property {Record<string, number>} bb the trait's blackboard, for its behaviour
  */
 /**
@@ -496,9 +526,11 @@
 /**
  * A talent's steps (干员-20, 职业-25): for its kills (its summons' too with `summons`) or the damage it deals (physical
  * only with `phys`), a step every `every` of them (1 by default), at most `max` steps, each with `mods`; the steps last
- * `seconds` from the last one when it has them; for an enemy's burst of `el` in its attack range (`burst`, 职业-29).
+ * `seconds` from the last one when it has them; for an enemy's burst of `el` in its attack range (`burst`, 职业-29). `gives`:
+ * a status the operator holds from its first step on, for the steps' time or for good (干员-20); `full`: more modifiers while
+ * every step is taken (干员-33).
  * @typedef {{ on: 'kill' | 'dealt' | 'burst' | 'status', mods: Record<string, number>, max: number, every?: number, seconds?: number, phys?: boolean, summons?: boolean, el?: string,
- *   shared?: boolean, status?: string }} TalentStack
+ *   shared?: boolean, status?: string, gives?: TalentStatus, full?: Record<string, number> }} TalentStack
  */
 /**
  * SP a talent gives on an event (干员-21, 职业-25): `sp` to the operator — or, on a heal, to the one healed —, `other`
@@ -516,6 +548,12 @@
  * @typedef {{ status?: { key: import('./status.js').StatusKey, seconds: number, value?: number }, debuff?: { seconds: number, mods: Record<string, number> },
  *   dot?: { amount?: number, scale?: number, seconds: number }, prob?: number, first?: boolean, when?: 'unblocked' | 'beyondRange', during?: number,
  *   ep?: { el: string, amount: number } }} TalentHit
+ */
+/**
+ * A status a talent gives where it gives no modifiers (干员-6, 干员-9, 干员-11, 干员-13, 干员-14, 干员-19, 干员-20, 干员-33): its
+ * key (状态-5) and strength — the status's own (抵抗: 0.5) when none is given. The status keeps the same-name rule of its own
+ * kind (状态-2), whoever gives it.
+ * @typedef {{ key: import('./status.js').StatusKey, value?: number }} TalentStatus
  */
 /**
  * Modifiers or flags an operator's trait gives other units (职业-20): the enemies it blocks (`blocked`), those its own
@@ -580,7 +618,7 @@
  * @typedef {{ when: 'blocked' | 'flying' | 'skillGround' | 'hpBelow' | 'heavy' | 'front' | 'near' | 'burst' | 'onGround' | 'skill' | 'elite'
  *   | 'unblocked' | 'notOwnBlocked' | 'hpAbove' | 'light' | 'tag' | 'rangedFoe' | 'status' | 'abnormal' | 'hpFull' | 'still' | 'statusAny' | 'first' | 'burstOf' | 'slainKind' | 'hpRatioAtMostOwn',
  *   atk?: number, dmg?: number, heal?: number, ep?: number, value?: number, noDodge?: boolean, tag?: string, status?: string, defFlat?: number, defPct?: number,
- *   statuses?: string[], seen?: string, on?: 'attack' | 'damage', inflict?: { key: string, seconds: number }, steal?: { atk: number, max: number }, sp?: number,
+ *   statuses?: string[], both?: number, seen?: string, on?: 'attack' | 'damage', inflict?: { key: string, seconds: number }, steal?: { atk: number, max: number }, sp?: number,
  *   mark?: { seconds: number, dmg?: number, arts?: number }, arts?: number, later?: boolean,
  *   el?: string, post?: boolean, burstDot?: number, epDot?: { el: string, scale: number, seconds: number } }} VsScale
  */
@@ -605,7 +643,7 @@
  * road of at least `cnt` passable ground tiles `allyExtra`, `enemyExtra` more (部署-5), `powers`
  * its factions, `rangeTalents` its talents for the units in its attack range while it is on the field (部署-6),
  * `critTalents` its chances to strike harder (攻击-4), `timedTalents` its talents in time on the field (部署-7),
- * `deployTalents` what its talents do at its deployment (部署-8); from its seat's runes, `runeMods` its always-on buff
+ * `deployTalents` what its talents do at its deployment (部署-8), `skillTalents` the talent fields as they read while its skill runs (技能-17); from its seat's runes, `runeMods` its always-on buff
  * (符文-3), `probSp` its chances of SP on dealing damage (符文-4), `rangeSp` the SP it gives in its attack range (符文-5); a
  * carried unit's record (符文-6) what its deployment does (`carried`, 装置-6). A 轰隆隆先生 card carries `rumble` (装置-7), a
  * ball card `ballCard` (足球-14). A summon's record names its owner's key (`summoner`)
@@ -615,8 +653,15 @@
  *   range: Cell[], skill?: SkillDef, branch?: string, profession?: string, rarity?: number, trait?: Partial<TraitDef>, respawnTime?: number, char?: string, look?: string,
  *   talentBb?: Record<string, number>, talentMods?: Record<string, number>, talentTrait?: Partial<TraitDef>, fieldTalents?: TeamTalent[], fieldAspd?: { ally: number, enemy: number, cnt: number, allyExtra: number, enemyExtra: number },
  *   powers?: string[], rangeTalents?: RangeTalent[],
- *   critTalents?: CritTalent[], timedTalents?: TimedTalent[], deployTalents?: DeployTalent[], summoner?: string, summon?: SummonDef,
+ *   critTalents?: CritTalent[], timedTalents?: TimedTalent[], deployTalents?: DeployTalent[], skillTalents?: SkillTalents, summoner?: string, summon?: SummonDef,
  *   runeMods?: Record<string, number>, probSp?: { prob: number, sp: number }[], rangeSp?: { sp: number, interval: number }, carried?: CarriedEffect, builder?: BuilderDef, rumble?: RumbleDef, ballCard?: boolean }} OperatorDef
+ */
+/**
+ * The talent fields of an operator that read differently while its skill runs (技能-17), each as it then reads: its in-range and
+ * chance talents, what its talents add to its trait (the lasting modifiers of its always-on talents as an `inSkill` entry of the
+ * trait's `whiles`). Only these three are read from it: the others (`timedTalents`, `deployTalents`, `fieldTalents`) are read
+ * from the record itself, so a skill that raised one would have no effect until the sim reads it too.
+ * @typedef {Pick<OperatorDef, 'talentTrait' | 'rangeTalents' | 'critTalents'>} SkillTalents
  */
 /**
  * A summon's card rules (召唤-3, 召唤-4): its limits on the field and held, what its owner's deployment adds (0: no card),
@@ -631,8 +676,9 @@
  */
 /**
  * A deployment talent (部署-8): SP between `sp[0]` and below `sp[1]`, a heal of every operator (`value` HP or `scale` × the
- * attack), shield layers. `break` is what each broken layer does (干员-14): stacked `mods`, at most `max`, and `sp`.
- * @typedef {{ sp?: [number, number], heal?: { value: number } | { scale: number }, shield?: number,
+ * attack), shield layers, a `status` it holds for good. `break` is what each broken layer does (干员-14): stacked `mods`, at most
+ * `max`, and `sp`.
+ * @typedef {{ sp?: [number, number], heal?: { value: number } | { scale: number }, shield?: number, status?: TalentStatus,
  *   break?: { mods?: { atkPct?: number, defPct?: number }, max?: number, sp?: number } }} DeployTalent
  */
 /**
@@ -644,8 +690,9 @@
  */
 /**
  * A timed talent (部署-7): from deployment, a step of `mods` every `seconds` up to `max` steps ('stack'), the mods once
- * after `seconds` ('after'), or the mods for `seconds` ('during').
- * @typedef {{ kind: 'stack' | 'after' | 'during', seconds: number, max: number, mods: Record<string, number> }} TimedTalent
+ * after `seconds` ('after'), or the mods for `seconds` ('during'); `status`: the status the operator holds from the first
+ * step on ('after', 'stack'), as it is given then, or for `seconds` from deployment ('during').
+ * @typedef {{ kind: 'stack' | 'after' | 'during', seconds: number, max: number, mods: Record<string, number>, status?: TalentStatus }} TimedTalent
  */
 /**
  * A chance talent (攻击-4): on each attack, with chance `prob`, the attack's 倍率 × `scale`, and maybe a stun of `stun`
@@ -658,18 +705,19 @@
 /**
  * An in-range talent (部署-6): modifiers for the enemies, or the (ranged, melee, of a profession) operators, in the
  * holder's attack range — or on the tiles of `area` around it, turned with it with `rotate` —, those for which `when`
- * holds when it has one; not the holder with `others`; only while `srcWhen` holds on the holder (职业-32).
- * @typedef {{ side: 'enemy' | 'ally', ranged: boolean, mods: Record<string, number>, melee?: boolean, profession?: string, professions?: string[], area?: Cell[],
+ * holds when it has one; not the holder with `others`; only while `srcWhen` holds on the holder (职业-32). `status`: a
+ * status the aura holds on each of them in place of modifiers (`mods` then empty).
+ * @typedef {{ side: 'enemy' | 'ally', ranged: boolean, mods: Record<string, number>, status?: TalentStatus, melee?: boolean, profession?: string, professions?: string[], area?: Cell[],
  *   rotate?: boolean, others?: boolean, srcWhen?: WhileMods['when'], flags?: Record<string, boolean>, during?: number,
  *   when?: { when: 'hpBelow' | 'hpAbove' | 'blocked' | 'normal' | 'flying' | 'epHalf' | 'hpRatioAtMostSrc' | 'sameDir' | 'maxHpHighest' | 'sluggish' | 'coldOnly' | 'frozen', value?: number } }} RangeTalent
  */
 /**
  * A team talent (部署-5): for the operators of a profession, of one of several (`professions`), of a faction, or every
- * friendly unit (`all`), its blackboard and the modifiers of its effects; `max`: of several such talents, the strongest
- * (同类效果取最高); `skill`: only while its holder's skill runs (true) or does not (false); `after`: only once its holder has
+ * friendly unit (`all`), its blackboard and the modifiers of its effects, or a status it holds on each (`status`); `max`: of
+ * several such talents, the strongest (同类效果取最高); `skill`: only while its holder's skill runs (true) or does not (false); `after`: only once its holder has
  * been on the field that many seconds.
  * @typedef {({ profession: string } | { professions: string[] } | { power: string } | { all: true })
- *   & { bb: Record<string, number>, mods?: Record<string, number>, max?: boolean, skill?: boolean, after?: number, maxCost?: number }} TeamTalent
+ *   & { bb: Record<string, number>, mods?: Record<string, number>, status?: TalentStatus, max?: boolean, skill?: boolean, after?: number, maxCost?: number }} TeamTalent
  */
 /**
  * Behaviours by key (ADR 0054, 0055): what a skill or a buff does beyond its data. Content brings them; the default is
@@ -896,6 +944,7 @@
  * @property {number} dur frames left of its duration, −1 for none
  * @property {number} ammo shots left of an ammo skill
  * @property {number} at the frame it started
+ * @property {true} [charged] it started with all its SP, so its 蓄力 part is in effect (技能-4)
  * @property {number} [spend] the deployment cost it takes to start (技能-10)
  * @property {boolean} [dollPending] set until this frame's flush when the skill has asked to switch to the 替身 (职业-15); absent otherwise, so a snapshot of a skill that never asked stays the same
  */
