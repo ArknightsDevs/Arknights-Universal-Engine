@@ -25,10 +25,10 @@
     "@aue/lint": "workspace:*",
     "@aue/testkit": "workspace:*",
     "@eslint/js": "^10.0.1",
-    "@types/node": "^22.18.0",
-    "eslint": "^10.14.0",
-    "fast-check": "^4.10.2",
-    "globals": "^17.14.0",
+    "@types/node": "^22.20.7",
+    "eslint": "^10.16.0",
+    "fast-check": "^4.11.0",
+    "globals": "^17.15.0",
     "typescript": "6.0.3"
   }
 }
