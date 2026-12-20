@@ -15,6 +15,6 @@
     "@aue/content": "workspace:*",
     "@aue/schema": "workspace:*",
     "@aue/sim": "workspace:*",
-    "playwright": "1.65.2"
+    "playwright": "1.66.0"
   }
 }
